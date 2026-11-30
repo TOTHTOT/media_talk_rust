@@ -283,8 +283,9 @@ powershell -File scripts/package-windows-installer.ps1 -Version 1.2.3
 
 输出 `media_talk_rust-1.2.3-windows-x86_64-setup.exe`。默认安装到
 `%LOCALAPPDATA%\Programs\MediaTalk`, 无需管理员权限; 开始菜单通过最小化的
-`run.bat gui` 启动, 卸载保留 `%APPDATA%\media_talk`。CI 使用
-`scripts/verify-windows-installer.ps1` 做真实安装、启动和卸载验收。
+`run.bat gui` 启动。卸载默认保留 `%APPDATA%\media_talk`, 用户勾选"同时删除
+用户数据"时才删除配置、通讯录和通话记录。CI 使用
+`scripts/verify-windows-installer.ps1` 分别验收默认保留和选择删除两条路径。
 
 ### GitHub Actions (推荐长期方案)
 

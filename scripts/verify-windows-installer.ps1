@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [string]$SetupPath
+    [string]$SetupPath,
+    [switch]$DeleteUserData
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,8 +10,8 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-function Invoke-Nsis([string]$Path) {
-    $p = Start-Process $Path -ArgumentList "/S" -Wait -PassThru
+function Invoke-Nsis([string]$Path, [string[]]$Arguments = @("/S")) {
+    $p = Start-Process $Path -ArgumentList $Arguments -Wait -PassThru
     Assert-True ($p.ExitCode -eq 0) "NSIS 进程失败: $Path, exit=$($p.ExitCode)"
 }
 
@@ -49,7 +50,9 @@ try {
     & (Join-Path $installDir "media_talk_rust.exe") --version
     Assert-True ($LASTEXITCODE -eq 0) "安装后的主程序无法独立启动"
 
-    Invoke-Nsis (Join-Path $installDir "Uninstall.exe")
+    $uninstallArgs = @("/S")
+    if ($DeleteUserData) { $uninstallArgs += "/DELETEUSERDATA" }
+    Invoke-Nsis (Join-Path $installDir "Uninstall.exe") $uninstallArgs
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ((Test-Path $installDir) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 500
@@ -57,9 +60,13 @@ try {
     Assert-True (-not (Test-Path $installDir)) "卸载后程序目录仍存在"
     Assert-True (-not (Test-Path $menuDir)) "卸载后开始菜单目录仍存在"
     Assert-True (-not (Test-Path $regPath)) "卸载后注册项仍存在"
-    Assert-True ((Get-Content $marker -Raw).Trim() -eq "preserve-user-data") "用户数据被修改"
+    if ($DeleteUserData) {
+        Assert-True (-not (Test-Path $dataDir)) "选择删除后用户数据目录仍存在"
+    } else {
+        Assert-True ((Get-Content $marker -Raw).Trim() -eq "preserve-user-data") "默认卸载修改了用户数据"
+    }
     $uninstalled = $true
-    Write-Host "安装、独立启动、卸载、用户数据保留: OK"
+    Write-Host "安装、独立启动、卸载、用户数据选项 (DeleteUserData=$DeleteUserData): OK"
 } finally {
     if (-not $uninstalled -and (Test-Path (Join-Path $installDir "Uninstall.exe"))) {
         Start-Process (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait
