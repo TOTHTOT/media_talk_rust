@@ -1,4 +1,5 @@
-!include "MUI2.nsh"
+﻿!include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !ifndef VERSION
 !define VERSION "dev"
@@ -23,6 +24,7 @@ BrandingText "MediaTalk ${VERSION}"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_COMPONENTS
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
@@ -52,5 +54,13 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\MediaTalk\Uninstall MediaTalk.lnk"
     RMDir "$SMPROGRAMS\MediaTalk"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MediaTalk"
+    ; CI 用显式开关验证删除路径; 图形界面则用下面的可选卸载区段.
+    ${GetOptions} "$CMDLINE" "/DELETEUSERDATA" $R0
+    IfErrors +2
+    RMDir /r "$APPDATA\media_talk"
     RMDir /r "$INSTDIR"
+SectionEnd
+
+Section /o "同时删除用户数据 (配置, 通讯录和通话记录)" UninstallData
+    RMDir /r "$APPDATA\media_talk"
 SectionEnd
