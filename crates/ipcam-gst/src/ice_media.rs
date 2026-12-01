@@ -111,6 +111,9 @@ impl IceMediaHandle {
     /// 停止会话 (pipeline 置 Null; agent 由调用方之后关闭, 顺序见模块注释).
     pub fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+        // 等 Null 切换完成再让调用方关 agent: nicesink/nicesrc 还在流线程
+        // 里引用 agent 时关闭会造成 use-after-free. 超时也继续收尾.
+        let _ = self.pipeline.state(gst::ClockTime::from_seconds(1));
     }
 
     /// (发送字节, 接收字节) 快照, 供 UI 状态行.
@@ -249,6 +252,16 @@ fn build_receive_branches(
     Ok(())
 }
 
+/// 把 pipeline 变成弱引用传给 pad-added 回调.
+///
+/// 回调挂在 pipeline 内的元素上, 若捕获强引用会形成
+/// element → 回调 → Pipeline → element 的环, 管线永不析构.
+fn weak_pipeline(pipeline: &gst::Pipeline) -> gst::glib::WeakRef<gst::Pipeline> {
+    let weak = gst::glib::WeakRef::new();
+    weak.set(Some(pipeline));
+    weak
+}
+
 fn build_video_send_branch(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
@@ -262,25 +275,25 @@ fn build_video_send_branch(
     let agent = agents.video.expect("video agent validated");
     let max_width = cfg.max_width;
     let pt = cfg.codecs.video_pt.unwrap_or(VIDEO_PT);
-    let pipeline_cb = pipeline.clone();
+    let pipeline_cb = weak_pipeline(pipeline);
     let bytes_cb = bytes.clone();
+    let on_pad = move |pad: gst::Pad| {
+        let pipeline = pipeline_cb
+            .upgrade()
+            .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
+        link_video_send(&pipeline, &pad, agent, max_width, pt, &bytes_cb)
+    };
     match source {
         TrackSource::File(path) => {
             let uri = file_uri(path)?;
-            plug_uri_source(pipeline, &uri, TrackKind::Video, move |pad| {
-                link_video_send(&pipeline_cb, &pad, agent, max_width, pt, &bytes_cb)
-            })?;
+            plug_uri_source(pipeline, &uri, TrackKind::Video, on_pad)?;
         }
         TrackSource::Rtsp { uri } => {
             let uri = uri.clone();
-            plug_uri_source(pipeline, &uri, TrackKind::Video, move |pad| {
-                link_video_send(&pipeline_cb, &pad, agent, max_width, pt, &bytes_cb)
-            })?;
+            plug_uri_source(pipeline, &uri, TrackKind::Video, on_pad)?;
         }
         TrackSource::LocalCamera { device } => {
-            plug_device_source(pipeline, camera_src_name(), device.as_deref(), move |pad| {
-                link_video_send(&pipeline_cb, &pad, agent, max_width, pt, &bytes_cb)
-            })?;
+            plug_device_source(pipeline, camera_src_name(), device.as_deref(), on_pad)?;
         }
         TrackSource::Mic => {
             return Err(GstStreamError::InvalidConfig(
@@ -303,25 +316,25 @@ fn build_audio_send_branch(
     info!(audio_src = %source.label(), "ice media: audio send branch");
     let agent = agents.audio.expect("audio agent validated");
     let pt = cfg.codecs.audio_pt;
-    let pipeline_cb = pipeline.clone();
+    let pipeline_cb = weak_pipeline(pipeline);
     let bytes_cb = bytes.clone();
+    let on_pad = move |pad: gst::Pad| {
+        let pipeline = pipeline_cb
+            .upgrade()
+            .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
+        link_audio_send(&pipeline, &pad, agent, pt, &bytes_cb)
+    };
     match source {
         TrackSource::Mic => {
-            plug_device_source(pipeline, mic_src_name(), None, move |pad| {
-                link_audio_send(&pipeline_cb, &pad, agent, pt, &bytes_cb)
-            })?;
+            plug_device_source(pipeline, mic_src_name(), None, on_pad)?;
         }
         TrackSource::File(path) => {
             let uri = file_uri(path)?;
-            plug_uri_source(pipeline, &uri, TrackKind::Audio, move |pad| {
-                link_audio_send(&pipeline_cb, &pad, agent, pt, &bytes_cb)
-            })?;
+            plug_uri_source(pipeline, &uri, TrackKind::Audio, on_pad)?;
         }
         TrackSource::Rtsp { uri } => {
             let uri = uri.clone();
-            plug_uri_source(pipeline, &uri, TrackKind::Audio, move |pad| {
-                link_audio_send(&pipeline_cb, &pad, agent, pt, &bytes_cb)
-            })?;
+            plug_uri_source(pipeline, &uri, TrackKind::Audio, on_pad)?;
         }
         TrackSource::LocalCamera { .. } => {
             return Err(GstStreamError::InvalidConfig(

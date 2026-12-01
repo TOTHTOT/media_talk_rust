@@ -50,6 +50,8 @@ pub struct RtpReceiver {
     /// 各轨 udpsrc 的 src pad, stop() 时从这里注入 EOS
     src_pads: Arc<Vec<gst::Pad>>,
     stats: Arc<crate::PktStats>,
+    /// 是否带录像出口 (path=Some): 只有录像才需要等 EOS 冲刷 muxer
+    record: bool,
 }
 
 impl RtpReceiver {
@@ -70,13 +72,20 @@ impl RtpReceiver {
         for pad in self.src_pads.iter() {
             let _ = pad.push_event(gst::event::Eos::new());
         }
-        if let Some(bus) = self.pipeline.bus() {
+        // 只有录像出口需要等 EOS 把 muxer/filesink 冲刷完; 纯播放
+        // (通话) 直接切 Null, 避免 5s 等待拖住 socket 释放.
+        if self.record
+            && let Some(bus) = self.pipeline.bus()
+        {
             let _ = bus.timed_pop_filtered(
                 gst::ClockTime::from_seconds(5),
                 &[gst::MessageType::Eos, gst::MessageType::Error],
             );
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+        // 等 Null 切换完成: udpsrc 释放共享 socket 后, 下一通才能重新
+        // 绑定同一端口. 超时也继续, 不让挂断卡死.
+        let _ = self.pipeline.state(gst::ClockTime::from_seconds(1));
     }
 }
 
@@ -122,6 +131,7 @@ pub fn start_rtp_receiver(cfg: RtpRecvConfig) -> Result<RtpReceiver, GstStreamEr
         stop_flag,
         src_pads: Arc::new(src_pads),
         stats,
+        record: cfg.path.is_some(),
     })
 }
 
@@ -189,7 +199,13 @@ fn spawn_bus_watchdog(
         .bus()
         .ok_or_else(|| GstStreamError::Init("pipeline has no bus".into()))?;
     std::thread::spawn(move || {
-        for msg in bus.iter() {
+        loop {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+                continue;
+            };
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }

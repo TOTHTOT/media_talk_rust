@@ -26,8 +26,13 @@ pub struct RtpSender {
 
 impl RtpSender {
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.pipeline.clone().set_state(gst::State::Null);
+        if self.stop_flag.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
+        // 等 Null 切换完成: udpsink 释放共享 socket 后, 下一通才能重新
+        // 绑定同一端口. 超时也继续, 不让挂断卡死.
+        let _ = self.pipeline.state(gst::ClockTime::from_seconds(1));
     }
 
     /// (视频包数, 音频包数) -- payloader src 上的 probe 实时累加,
@@ -87,14 +92,19 @@ fn build_shared_file_track(
 ) -> Result<(), GstStreamError> {
     let stats_audio = stats.clone();
     let stats_video = stats.clone();
-    let pipeline_for_audio = pipeline.clone();
-    let pipeline_for_video = pipeline.clone();
+    // 回调挂在 pipeline 内的元素上: 只能拿 Weak, 否则 element → 回调 →
+    // Arc<Pipeline> → element 形成引用环, stop 后 pipeline/socket 永远不释放.
+    let pipeline_for_audio = std::sync::Arc::downgrade(pipeline);
+    let pipeline_for_video = std::sync::Arc::downgrade(pipeline);
     plug_shared_uri_source(
         pipeline,
         uri,
         Some(std::sync::Arc::new(move |pad| {
+            let pipeline = pipeline_for_audio
+                .upgrade()
+                .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
             link_audio_send_chain(
-                &pipeline_for_audio,
+                &pipeline,
                 &pad,
                 audio_dest,
                 audio_socket.clone(),
@@ -102,8 +112,11 @@ fn build_shared_file_track(
             )
         })),
         Some(std::sync::Arc::new(move |pad| {
+            let pipeline = pipeline_for_video
+                .upgrade()
+                .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
             link_video_send_chain(
-                &pipeline_for_video,
+                &pipeline,
                 &pad,
                 video_dest,
                 video_socket.clone(),
@@ -140,7 +153,7 @@ pub fn start_rtp_sender(cfg: RtpSendConfig) -> Result<RtpSender, GstStreamError>
     // 先 Playing 再起 bus/stats 线程: 失败直接返回, 不泄漏线程.
     crate::gstutil::set_playing_with_detail(&pipeline, "pipeline set Playing")
         .map_err(GstStreamError::Init)?;
-    spawn_bus_logger(&pipeline)?;
+    spawn_bus_logger(&pipeline, stop_flag.clone())?;
     spawn_stats_logger(stats.clone(), stop_flag.clone());
 
     info!(
@@ -189,21 +202,31 @@ fn build_sender_tracks(
 }
 
 /// bus 线程: 只盯 EOS/Error 打日志, 不负责拆管线.
-/// iter 在 bus entering flushing 时也会结束 (不一定是 EOS/Error), 盲目
-/// set_state(Null) 会把刚起起来的管线误杀; 收尾统一由 stop/Drop 负责.
-fn spawn_bus_logger(pipeline: &gst::Pipeline) -> Result<(), GstStreamError> {
+/// 用 timed_pop 轮询 stop_flag, 避免 stop 后线程永远阻塞在 bus.iter()
+/// 并拖住 pipeline/socket 的释放.
+fn spawn_bus_logger(
+    pipeline: &gst::Pipeline,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(), GstStreamError> {
     let bus = pipeline
         .clone()
         .bus()
         .ok_or_else(|| GstStreamError::Init("pipeline has no bus".into()))?;
     std::thread::spawn(move || {
-        let mut reason = "flushed";
-        for msg in bus.iter() {
+        let reason = loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                break "stopped";
+            }
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+                continue;
+            };
+            if stop_flag.load(Ordering::Relaxed) {
+                break "stopped";
+            }
             match msg.view() {
                 gst::MessageView::Eos(_) => {
                     info!("rtp sender: file playback finished (EOS)");
-                    reason = "eos";
-                    break;
+                    break "eos";
                 }
                 gst::MessageView::Error(e) => {
                     // gst 元素错误文本会带原始 uri (含明文 rtsp://user:pass@...),
@@ -214,12 +237,11 @@ fn spawn_bus_logger(pipeline: &gst::Pipeline) -> Result<(), GstStreamError> {
                         .map(|d| redact_uri_credentials(&d))
                         .unwrap_or_default();
                     warn!(error = %error_text, debug = %debug_text, "rtp sender error");
-                    reason = "error";
-                    break;
+                    break "error";
                 }
                 _ => {}
             }
-        }
+        };
         debug!(reason, "rtp sender: bus thread exiting");
     });
     Ok(())
@@ -310,47 +332,39 @@ fn build_track(
 }
 
 fn build_video_track(
-    pipeline: &gst::Pipeline,
+    pipeline: &Arc<gst::Pipeline>,
     source: &TrackSource,
     dest: RtpDest,
     socket: Option<crate::SharedUdpSocket>,
     stats: Arc<crate::PktStats>,
 ) -> Result<(), GstStreamError> {
     info!(?source, "building video track");
-    let pipeline_for_chain = pipeline.clone();
-    let pipeline_for_build = pipeline.clone();
+    let pipeline_for_chain = Arc::downgrade(pipeline);
     let chain_fn = move |pad| {
-        link_video_send_chain(
-            &pipeline_for_chain,
-            &pad,
-            dest,
-            socket.clone(),
-            stats.clone(),
-        )
+        let pipeline = pipeline_for_chain
+            .upgrade()
+            .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
+        link_video_send_chain(&pipeline, &pad, dest, socket.clone(), stats.clone())
     };
-    build_track(&pipeline_for_build, source, TrackKind::Video, chain_fn)
+    build_track(pipeline, source, TrackKind::Video, chain_fn)
 }
 
 fn build_audio_track(
-    pipeline: &gst::Pipeline,
+    pipeline: &Arc<gst::Pipeline>,
     source: &TrackSource,
     dest: AudioDest,
     socket: Option<crate::SharedUdpSocket>,
     stats: Arc<crate::PktStats>,
 ) -> Result<(), GstStreamError> {
     info!(?source, "building audio track");
-    let pipeline_for_chain = pipeline.clone();
-    let pipeline_for_build = pipeline.clone();
+    let pipeline_for_chain = Arc::downgrade(pipeline);
     let chain_fn = move |pad| {
-        link_audio_send_chain(
-            &pipeline_for_chain,
-            &pad,
-            dest,
-            socket.clone(),
-            stats.clone(),
-        )
+        let pipeline = pipeline_for_chain
+            .upgrade()
+            .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
+        link_audio_send_chain(&pipeline, &pad, dest, socket.clone(), stats.clone())
     };
-    build_track(&pipeline_for_build, source, TrackKind::Audio, chain_fn)
+    build_track(pipeline, source, TrackKind::Audio, chain_fn)
 }
 
 /// Build video and/or audio tracks based on config.
