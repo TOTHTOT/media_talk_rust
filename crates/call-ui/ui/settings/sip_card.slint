@@ -198,7 +198,7 @@ export component SipSettingsCard inherits KitCard {
             }
         }
 
-        // 高级: 被叫侧 RTP 首选端口 (主叫永远临时端口), 被占时回退临时端口
+        // 高级: RTP 首选端口 (主叫/被叫都先尝试), 被占时回退临时端口
         Text {
             text: @tr("高级");
             color: KitThemeContext.current.text-secondary;

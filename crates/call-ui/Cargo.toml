@@ -42,6 +42,10 @@ serde_json = { workspace = true }
 slint-build = "=1.19.0"
 slint-kit-build = "=0.9.0"
 
+[dev-dependencies]
+# headless UI 测试: 不依赖窗口系统/摄像头, 验证属性清理
+i-slint-backend-testing = "=1.19.0"
+
 [features]
 # 板子 (Armbian 无桌面) 用 KMS 直显: 编译时 --features kms,
 # 运行时 SLINT_BACKEND=linuxkms-* 选择渲染器. 需要系统包

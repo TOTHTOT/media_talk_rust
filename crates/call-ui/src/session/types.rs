@@ -7,20 +7,20 @@ use std::time::Duration;
 use ipcam_gst::{TrackSource, VideoFrameSink};
 pub use ipcam_sip::{CallRoutes, UpdateMsg};
 use parking_lot::Mutex;
+use rsipstack::dialog::DialogId;
 use rsipstack::sip as rsip;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::bridge::UiHandle;
 pub use crate::bridge::WorkerCmd;
 
-/// 被叫侧 RTP 端口默认值 (音频, 视频); 可通过 GuiSipConfig.rtp_ports 自定义
+/// RTP 端口默认值 (音频, 视频); 可通过 GuiSipConfig.rtp_ports 自定义
 pub const DEFAULT_AUDIO_RTP_PORT: u16 = 40000;
 pub const DEFAULT_VIDEO_RTP_PORT: u16 = 40002;
 
-/// RTP 端口对: 本机用于接收 RTP 的音频/视频端口.
-/// 语义是"被叫首选端口": 主叫永远用临时端口 (见 `bind_recv_sockets`),
-/// 被叫优先用它, 被占时回退临时端口
+/// RTP 端口对: 本机用于接收 RTP 的音频/视频首选端口.
+/// 主叫/被叫都会先尝试它, 被占时回退临时端口 (见 `bind_recv_sockets`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpPorts {
     pub audio: u16,
@@ -45,14 +45,11 @@ pub struct RecvSockets {
 
 /// 为本路通话绑定 RTP socket 并确定接收端口.
 ///
-/// `preferred: Some` (被叫) 先试配置端口, 被占 (典型: 同机还跑着别的
-/// 通话进程) 回退临时端口; `None` (主叫) 直接临时端口.
+/// `preferred: Some` 先试配置端口, 被占 (典型: 同机还跑着别的
+/// 通话进程) 回退临时端口; `None` 直接临时端口 (测试/强制临时端口).
 ///
-/// 为什么主叫不能先试配置端口: 同机对跑 answer 示例时它对端也是
-/// 40000/40002, 双方声明相同接收端口会让两路发送互相投错 socket —
-/// 后绑方靠 SO_REUSEADDR 能绑上, 但 Windows 把单播 UDP 全投给先绑的
-/// socket, 表现就是收端 stats 永远 0 包 (2026-10-18 实测复现). 主叫
-/// 用临时端口后两进程各绑各的, 从根上避开.
+/// 绑非 0 端口不带 SO_REUSEADDR, 端口被占会真实失败并回退; 不会出现
+/// 同机两进程共享同一端口、Windows 把单播包全投给先绑者的问题.
 pub fn bind_recv_sockets(
     local: Ipv4Addr,
     preferred: Option<RtpPorts>,
@@ -68,15 +65,21 @@ pub fn bind_recv_sockets(
     };
     if let Some(preferred) = preferred {
         match bind_pair(preferred.audio, preferred.video) {
-            Ok(ok) => return Ok(ok),
+            Ok((ports, sockets)) => {
+                info!(%local, requested = ?preferred, actual = ?ports, "recv sockets bound at requested ports");
+                return Ok((ports, sockets));
+            }
             Err(e) => {
                 let (ports, sockets) = bind_pair(0, 0)?;
-                warn!(error = %e, ?preferred, fallback = ?ports, "preferred RTP ports unavailable, fall back to ephemeral");
+                warn!(error = %e, %local, requested = ?preferred, actual = ?ports, "preferred RTP ports unavailable, fall back to ephemeral");
                 return Ok((ports, sockets));
             }
         }
     }
-    bind_pair(0, 0)
+    // preferred=None: 直接要临时端口 (0), 日志里 actual 就是 OS 分配的真实端口
+    let (ports, sockets) = bind_pair(0, 0)?;
+    info!(%local, requested = "ephemeral", actual = ?ports, "recv sockets bound at ephemeral ports");
+    Ok((ports, sockets))
 }
 
 /// 来电振铃等待用户接听的最长时间, 超时自动拒接, 避免对端挂死在 ringing
@@ -90,6 +93,37 @@ pub struct SipIceConfig {
     pub enabled: bool,
     /// STUN URI (如 `stun://stun.miwifi.com:3478`); None = 仅 host 候选.
     pub stun: Option<String>,
+}
+
+/// 注册身份: 只在 SipClient 创建时使用, 变更需要重建 client 并重新注册.
+#[derive(Debug, Clone)]
+pub struct SipIdentity {
+    /// SIP 服务器地址 (注册与呼叫都走它)
+    pub server: SocketAddr,
+    /// SIP 账号 (同时作为注册用户名)
+    pub username: String,
+    /// 账号密码 (digest 鉴权)
+    pub password: String,
+    /// 注册有效期 (秒), 续期按 75% 提前
+    pub expires: u32,
+    /// 强制绑定的本机 IPv4 网卡; None 走 ipcam_sip::local_ipv4() 自动选
+    pub local_ip: Option<Ipv4Addr>,
+}
+
+/// 非核心 SIP 通话配置: 每通电话开始时取快照, 变更只影响下一通.
+#[derive(Debug, Clone)]
+pub struct CallConfig {
+    /// 通话时回传给对端的音频源 (麦克风/文件)
+    pub audio_src: TrackSource,
+    /// 通话时发给对端的视频源 (相机/文件/RTSP)
+    pub video_src: TrackSource,
+    /// 视频限宽 (对端解码能力, 超宽源降采样); 0 = 不限
+    pub max_width: u32,
+    /// 通话 RTP 首选接收端口 (音频, 视频); 默认 RtpPorts::DEFAULT.
+    /// 主叫/被叫都先尝试它, 被占时回退临时端口, 见 `bind_recv_sockets`
+    pub rtp_ports: RtpPorts,
+    /// SIP 通话 ICE 配置 (默认关闭, 保持原有普通 RTP 行为).
+    pub ice: SipIceConfig,
 }
 
 /// SIP 配置: 服务器账号 + 本机媒体源, 由 UI 入口装配.
@@ -112,8 +146,8 @@ pub struct GuiSipConfig {
     pub video_src: TrackSource,
     /// 视频限宽 (对端解码能力, 超宽源降采样); 0 = 不限
     pub max_width: u32,
-    /// 被叫侧 RTP 首选端口 (音频, 视频); 默认 RtpPorts::DEFAULT.
-    /// 主叫不用它 (永远临时端口), 被叫被占时回退临时端口, 见 `bind_recv_sockets`
+    /// 通话 RTP 首选接收端口 (音频, 视频); 默认 RtpPorts::DEFAULT.
+    /// 主叫/被叫都先尝试它, 被占时回退临时端口, 见 `bind_recv_sockets`
     pub rtp_ports: RtpPorts,
     /// SIP 通话 ICE 配置 (默认关闭, 保持原有普通 RTP 行为).
     pub ice: SipIceConfig,
@@ -136,9 +170,97 @@ impl Default for GuiSipConfig {
     }
 }
 
+impl GuiSipConfig {
+    /// 启动聚合配置中的注册身份.
+    pub fn identity(&self) -> SipIdentity {
+        SipIdentity {
+            server: self.server,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            expires: self.expires,
+            local_ip: self.local_ip,
+        }
+    }
+
+    /// 启动聚合配置中的通话配置.
+    pub fn call(&self) -> CallConfig {
+        CallConfig {
+            audio_src: self.audio_src.clone(),
+            video_src: self.video_src.clone(),
+            max_width: self.max_width,
+            rtp_ports: self.rtp_ports,
+            ice: self.ice.clone(),
+        }
+    }
+}
+
 /// 当前通话的控制通道发送端 (存入槽位, UI 发 Hangup 时取出发送).
 /// Some = 通话中/响铃中, None = 空闲. WorkerCmd::Hangup → call_ctl_tx.try_send()
 pub type CallCtlTx = Arc<Mutex<Option<mpsc::Sender<WorkerCmd>>>>;
+
+/// 每通电话的退出清理: 占线槽位 + re-INVITE 路由.
+///
+/// 正常路径调用 `clear()`; panic 或任务 abort 跳过 `clear()` 时由 Drop
+/// 兜底, 避免永久占线或死路由.
+pub(crate) struct CallGuard {
+    slot: CallCtlTx,
+    route: Option<(CallRoutes, DialogId)>,
+    armed: bool,
+}
+
+impl CallGuard {
+    pub fn new(slot: CallCtlTx) -> Self {
+        Self {
+            slot,
+            route: None,
+            armed: true,
+        }
+    }
+
+    /// 接管一个已登记的路由 (来电在 dispatch 里先登记再 spawn).
+    pub fn watch_route(&mut self, routes: CallRoutes, id: DialogId) {
+        self.route = Some((routes, id));
+    }
+
+    /// 登记并接管 re-INVITE 路由 (主叫在 INVITE 200 OK 后调用).
+    pub fn register_route(
+        &mut self,
+        routes: CallRoutes,
+        id: DialogId,
+        update_tx: mpsc::Sender<UpdateMsg>,
+    ) {
+        routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), update_tx);
+        self.watch_route(routes, id);
+    }
+
+    /// 正常收尾: 释放占线、摘除路由, 并解除 Drop 兜底.
+    ///
+    /// 调用方应先发终态 UI 事件再 `clear()`, 避免新通话在两步之间占槽后被
+    /// 旧的 `Terminated`/`Failed` 事件覆盖.
+    pub fn clear(&mut self) {
+        *self.slot.lock() = None;
+        self.clear_route();
+        self.armed = false;
+    }
+
+    fn clear_route(&mut self) {
+        if let Some((routes, id)) = self.route.take() {
+            routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.slot.lock() = None;
+            self.clear_route();
+        }
+    }
+}
 
 /// CLI 覆盖项: GUI 入口的每个参数都是可选覆盖, 缺省由 sip_settings::resolve
 /// 按 "kv > 内置默认" 补全为 GuiSipConfig. 媒体源/端口/ICE 保持 CLI 原始
@@ -165,10 +287,21 @@ pub struct GuiSipOverrides {
     pub ice: Option<bool>,
     /// STUN URI 覆盖 (空串 = 仅 host 候选)
     pub stun: Option<String>,
-    /// 被叫侧视频 RTP 首选端口覆盖
+    /// 视频 RTP 首选端口覆盖
     pub video_rtp_port: Option<u16>,
-    /// 被叫侧音频 RTP 首选端口覆盖
+    /// 音频 RTP 首选端口覆盖
     pub audio_rtp_port: Option<u16>,
+}
+
+impl GuiSipOverrides {
+    /// 每通电话现读 kv 生成不可变快照.
+    ///
+    /// 解析失败直接返回错误, 由通话入口拒绝/中止并通知 UI, 不静默沿用旧配置.
+    /// `Store` 每次独立打开, 不与 UI 线程的 `Rc<Store>` 共享.
+    pub(crate) fn load_call_config(&self) -> anyhow::Result<Arc<CallConfig>> {
+        let store = crate::store::Store::open()?;
+        crate::sip_settings::resolve_call(&store, self).map(Arc::new)
+    }
 }
 
 /// Dial 预检查返回: (被叫 URI, 控制通道接收端) 给 handle_outgoing 用.
@@ -213,8 +346,8 @@ pub type DialPrep = (rsip::Uri, mpsc::Receiver<WorkerCmd>);
 ///     call_loop->>RSL: reply_tx.send(answer SDP)
 /// ```
 pub(crate) struct CallBase {
-    /// SIP 配置 (服务器/账号/媒体源/RTP 端口)
-    pub cfg: Arc<GuiSipConfig>,
+    /// 本通电话的非核心 SIP 配置快照 (媒体源/RTP 端口/ICE)
+    pub call: Arc<CallConfig>,
     /// UI 事件回投句柄
     pub ui: UiHandle,
     /// 视频帧回调 (对端画面送 GUI 上屏)
@@ -245,10 +378,63 @@ mod tests {
 
     const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-    /// 主叫 (preferred=None): 总是拿到非 0 的临时端口, 音/视频不同;
+    fn dialog_id() -> DialogId {
+        DialogId {
+            call_id: "call-1".into(),
+            local_tag: "local".into(),
+            remote_tag: "remote".into(),
+        }
+    }
+
+    #[test]
+    fn call_guard_clears_slot_on_drop() {
+        let slot: CallCtlTx = Arc::new(Mutex::new(None));
+        let (tx, _rx) = mpsc::channel(1);
+        {
+            let _guard = CallGuard::new(slot.clone());
+            *slot.lock() = Some(tx);
+            assert!(slot.lock().is_some());
+        }
+        assert!(slot.lock().is_none());
+    }
+
+    #[test]
+    fn call_guard_clear_does_not_clear_next_call() {
+        let slot: CallCtlTx = Arc::new(Mutex::new(None));
+        let (tx, _rx) = mpsc::channel(1);
+        let mut guard = CallGuard::new(slot.clone());
+        *slot.lock() = Some(tx);
+
+        guard.clear();
+        assert!(slot.lock().is_none());
+
+        // 旧任务退出前, 新通话已占用槽位: 旧 guard 不得再清一次.
+        let (next_tx, _next_rx) = mpsc::channel(1);
+        *slot.lock() = Some(next_tx);
+        drop(guard);
+        assert!(slot.lock().is_some());
+    }
+
+    #[test]
+    fn call_guard_removes_route_on_drop() {
+        let routes: CallRoutes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let id = dialog_id();
+        let (tx, _rx) = mpsc::channel(1);
+        routes.lock().unwrap().insert(id.clone(), tx);
+
+        {
+            let mut guard = CallGuard::new(Arc::new(Mutex::new(None)));
+            guard.watch_route(routes.clone(), id.clone());
+            assert!(routes.lock().unwrap().contains_key(&id));
+        }
+
+        assert!(routes.lock().unwrap().get(&id).is_none());
+    }
+
+    /// preferred=None (强制临时端口): 拿到非 0 端口, 音/视频不同;
     /// socket 活着期间端口确实被占住
     #[test]
-    fn outgoing_always_gets_ephemeral_ports() {
+    fn forced_ephemeral_binding_gets_ports() {
         let (ports, _sockets) = bind_recv_sockets(LOOPBACK, None).unwrap();
         assert_ne!(ports.audio, 0);
         assert_ne!(ports.video, 0);
@@ -259,9 +445,9 @@ mod tests {
         );
     }
 
-    /// 被叫首选端口空闲时按配置绑; 端口值原样返回
+    /// 首选端口空闲时按配置绑; 端口值原样返回 (主叫/被叫共用)
     #[test]
-    fn incoming_binds_preferred_when_free() {
+    fn preferred_ports_are_used_when_free() {
         // 先问 OS 要两个临时端口再立刻释放, 得到两个当前大概率空闲的
         // 端口号当"配置值", 避免测试钉死端口撞车
         let (free, _tmp) = bind_recv_sockets(LOOPBACK, None).unwrap();
@@ -270,10 +456,10 @@ mod tests {
         assert_eq!(ports, free);
     }
 
-    /// 被叫首选端口已被占 (同机另一个通话进程) 时回退临时端口,
+    /// 首选端口已被占 (同机另一个通话进程) 时回退临时端口,
     /// 且回退端口不等于被占的配置值
     #[test]
-    fn incoming_falls_back_when_preferred_occupied() {
+    fn preferred_ports_fall_back_when_occupied() {
         let (occupied, _blockers) = bind_recv_sockets(LOOPBACK, None).unwrap();
         let (ports, _sockets) = bind_recv_sockets(LOOPBACK, Some(occupied)).unwrap();
         assert_ne!(ports.audio, occupied.audio);

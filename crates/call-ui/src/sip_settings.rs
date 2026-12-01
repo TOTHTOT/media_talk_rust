@@ -1,5 +1,6 @@
 //! SIP 通话设置卡: 启动时把 "CLI 覆盖 > kv > 内置默认" 合成 GuiSipConfig,
-//! 并装配设置页 SIP 卡片的写 kv 回调 (下次呼叫生效).
+//! 并装配设置页 SIP 卡片的写 kv 回调. 非核心通话参数下一通生效; 注册身份
+//! (server/账号/密码/expires/local_ip) 仍需重启后生效.
 //!
 //! kv 缺失时用内置默认播种, 设置页总要有值可显示; 播种值是内置默认而非
 //! CLI 覆盖 — 覆盖只影响本次启动, 不落库.
@@ -9,13 +10,13 @@ use std::rc::Rc;
 
 use anyhow::bail;
 use slint::ComponentHandle as _;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::MainWindow;
 use crate::app::{NoticeKind, NoticeLevel};
 use crate::session::{
-    DEFAULT_AUDIO_RTP_PORT, DEFAULT_VIDEO_RTP_PORT, GuiSipConfig, GuiSipOverrides, RtpPorts,
-    SipIceConfig,
+    CallConfig, DEFAULT_AUDIO_RTP_PORT, DEFAULT_VIDEO_RTP_PORT, GuiSipConfig, GuiSipOverrides,
+    RtpPorts, SipIceConfig, SipIdentity,
 };
 use crate::store::Store;
 
@@ -130,6 +131,21 @@ where
     }
 }
 
+/// 通话配置数值项: 空值用默认; 非空但非法直接报错, 由通话入口通知 UI.
+/// 与 `parse_kv` 不同, 这里不静默回退 — 坏配置必须让本次通话显式失败.
+fn parse_call_kv<T>(key: &str, raw: &str, default: T) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    raw.parse::<T>()
+        .map_err(|e| anyhow::anyhow!("{key} 值 {raw:?} 无效: {e}"))
+}
+
 /// 合成最终 SIP 配置: CLI 覆盖 > kv > 内置默认; kv 缺失时播种内置默认.
 /// 媒体源解析与 local_ip 仅 IPv4 的报错语义与原 main.rs 装配完全一致.
 ///
@@ -146,6 +162,24 @@ where
 ///
 /// ```
 pub fn resolve(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<GuiSipConfig> {
+    let identity = resolve_identity(store, over)?;
+    let call = resolve_call(store, over)?;
+    Ok(GuiSipConfig {
+        server: identity.server,
+        username: identity.username,
+        password: identity.password,
+        expires: identity.expires,
+        local_ip: identity.local_ip,
+        audio_src: call.audio_src,
+        video_src: call.video_src,
+        max_width: call.max_width,
+        rtp_ports: call.rtp_ports,
+        ice: call.ice,
+    })
+}
+
+/// 只解析注册身份 (server/账号/密码/expires/local_ip).
+pub fn resolve_identity(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<SipIdentity> {
     let server = over.server.unwrap_or_else(|| {
         parse_kv(
             KV_SIP_SERVER,
@@ -192,53 +226,79 @@ pub fn resolve(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<GuiSipCo
             }
         }
     };
-    // 源存 CLI 原始串, 合成时才解析 (与原 main.rs 相同, 解析错直接报错退出)
-    let video_src_raw = over
-        .video_src
-        .clone()
-        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_VIDEO_SRC, DEFAULT_VIDEO_SRC));
-    let video_src = ipcam_gst::parse_track_source(&video_src_raw).map_err(anyhow::Error::msg)?;
-    let audio_src_raw = over
-        .audio_src
-        .clone()
-        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_AUDIO_SRC, DEFAULT_AUDIO_SRC));
-    let audio_src = ipcam_gst::parse_track_source(&audio_src_raw).map_err(anyhow::Error::msg)?;
-    let max_width = over.max_width.unwrap_or_else(|| {
-        parse_kv(
-            KV_SIP_MAX_WIDTH,
-            &kv_or_seed(store, KV_SIP_MAX_WIDTH, &DEFAULT_MAX_WIDTH.to_string()),
-            DEFAULT_MAX_WIDTH,
-        )
-    });
-    let ice = over
-        .ice
-        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_ICE, "0") == "1");
-    // STUN 与原 main.rs 一致: 空串 = None (仅 host 候选), 不 trim
-    let stun_raw = over
-        .stun
-        .clone()
-        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_STUN, DEFAULT_STUN));
-    let stun = (!stun_raw.is_empty()).then_some(stun_raw);
-    let video_rtp_port = over.video_rtp_port.unwrap_or_else(|| {
-        parse_kv(
-            KV_SIP_RTP_VIDEO,
-            &kv_or_seed(store, KV_SIP_RTP_VIDEO, &DEFAULT_VIDEO_RTP_PORT.to_string()),
-            DEFAULT_VIDEO_RTP_PORT,
-        )
-    });
-    let audio_rtp_port = over.audio_rtp_port.unwrap_or_else(|| {
-        parse_kv(
-            KV_SIP_RTP_AUDIO,
-            &kv_or_seed(store, KV_SIP_RTP_AUDIO, &DEFAULT_AUDIO_RTP_PORT.to_string()),
-            DEFAULT_AUDIO_RTP_PORT,
-        )
-    });
-    Ok(GuiSipConfig {
+    Ok(SipIdentity {
         server,
         username,
         password,
         expires,
         local_ip,
+    })
+}
+
+/// 取 CLI 覆盖或 kv 字符串; kv 缺失时播种默认.
+fn over_or_kv(over: Option<&str>, store: &Store, key: &str, default: &str) -> String {
+    over.map(str::to_owned)
+        .unwrap_or_else(|| kv_or_seed(store, key, default))
+}
+
+/// 数值项: CLI 覆盖优先, 否则读 kv 并严格解析.
+fn over_or_kv_num<T>(over: Option<T>, store: &Store, key: &str, default: T) -> anyhow::Result<T>
+where
+    T: std::str::FromStr + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    match over {
+        Some(v) => Ok(v),
+        None => parse_call_kv(key, &kv_or_seed(store, key, &default.to_string()), default),
+    }
+}
+
+/// 媒体源: CLI 覆盖或 kv 原始串, 再解析为 `TrackSource`.
+fn over_or_kv_source(
+    over: Option<&str>,
+    store: &Store,
+    key: &str,
+    default: &str,
+) -> anyhow::Result<ipcam_gst::TrackSource> {
+    let raw = over_or_kv(over, store, key, default);
+    ipcam_gst::parse_track_source(&raw).map_err(anyhow::Error::msg)
+}
+
+/// 只解析非核心通话配置 (媒体源/限宽/RTP 端口/ICE/STUN).
+pub fn resolve_call(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<CallConfig> {
+    // 源存 CLI 原始串, 合成时才解析 (与原 main.rs 相同, 解析错直接报错)
+    let video_src = over_or_kv_source(
+        over.video_src.as_deref(),
+        store,
+        KV_SIP_VIDEO_SRC,
+        DEFAULT_VIDEO_SRC,
+    )?;
+    let audio_src = over_or_kv_source(
+        over.audio_src.as_deref(),
+        store,
+        KV_SIP_AUDIO_SRC,
+        DEFAULT_AUDIO_SRC,
+    )?;
+    let max_width = over_or_kv_num(over.max_width, store, KV_SIP_MAX_WIDTH, DEFAULT_MAX_WIDTH)?;
+    let ice = over
+        .ice
+        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_ICE, "0") == "1");
+    // STUN 与原 main.rs 一致: 空串 = None (仅 host 候选), 不 trim
+    let stun = over_or_kv(over.stun.as_deref(), store, KV_SIP_STUN, DEFAULT_STUN);
+    let stun = (!stun.is_empty()).then_some(stun);
+    let video_rtp_port = over_or_kv_num(
+        over.video_rtp_port,
+        store,
+        KV_SIP_RTP_VIDEO,
+        DEFAULT_VIDEO_RTP_PORT,
+    )?;
+    let audio_rtp_port = over_or_kv_num(
+        over.audio_rtp_port,
+        store,
+        KV_SIP_RTP_AUDIO,
+        DEFAULT_AUDIO_RTP_PORT,
+    )?;
+    Ok(CallConfig {
         audio_src,
         video_src,
         max_width,
@@ -294,9 +354,9 @@ pub(crate) fn ui_strings(cfg: &GuiSipConfig) -> SipUiStrings {
     }
 }
 
-/// 装配 SIP 设置页回调: 文本项 trim 后写 kv (下次呼叫生效), ICE 开关写
-/// "1"/"0"; 数字项 (注册有效期/限宽/RTP 端口) 在 Rust 侧解析, 非法输入
-/// 静默保留旧值 — 输入即提交, 中间态必然非法, 弹 toast 只会刷屏.
+/// 装配 SIP 设置页回调: 文本项 trim 后写 kv, ICE 开关写 "1"/"0";
+/// 数字项在 Rust 侧解析, 非法输入不写 kv. 非核心通话配置下一通生效,
+/// 注册身份配置提示重启后生效.
 ///
 /// # Arguments
 ///
@@ -318,10 +378,14 @@ pub(crate) fn wire_sip_settings(ui: &MainWindow, store: &Rc<Store>) {
 }
 
 fn save_text(store: &Store, key: &str, value: &str, label: &str) -> bool {
-    if let Err(e) = store.kv_set(key, value.trim()) {
+    let value = value.trim();
+    if let Err(e) = store.kv_set(key, value) {
         error!(err = %e, key, label, "save sip setting failed");
         false
     } else {
+        // 成功保存默认只弹 toast, 不刷 INFO; 排查时用
+        // RUST_LOG=call_ui::sip_settings=debug 看每次写入.
+        debug!(key, value = %redact_kv(key, value), label, "sip setting saved");
         true
     }
 }
@@ -331,6 +395,7 @@ where
     T: std::str::FromStr + ToString,
 {
     let Ok(n) = raw.trim().parse::<T>() else {
+        debug!(key, raw, label, "ignore invalid sip setting input");
         return false;
     };
     save_text(store, key, &n.to_string(), label)
@@ -340,21 +405,36 @@ fn save_flag(store: &Store, key: &str, value: bool, label: &str) -> bool {
     save_text(store, key, if value { "1" } else { "0" }, label)
 }
 
-fn notify_saved(weak: &slint::Weak<MainWindow>) {
+fn notify_saved_next(weak: &slint::Weak<MainWindow>) {
     if let Some(ui) = weak.upgrade() {
         ui.invoke_notify(
             NoticeLevel::Info as i32,
             NoticeKind::Raw as i32,
-            "已保存, 下次呼叫生效".into(),
+            "已保存, 下一通生效".into(),
         );
     }
+}
+
+fn notify_saved_restart(weak: &slint::Weak<MainWindow>) {
+    if let Some(ui) = weak.upgrade() {
+        ui.invoke_notify(
+            NoticeLevel::Info as i32,
+            NoticeKind::Raw as i32,
+            "已保存, 重启后生效".into(),
+        );
+    }
+}
+
+/// 媒体源非法时不写 kv, 避免下一通读取配置失败而无法起媒体.
+fn source_valid(value: &str) -> bool {
+    ipcam_gst::parse_track_source(value.trim()).is_ok()
 }
 
 fn wire_sip_server(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_server(move |v| {
         if save_text(&store, KV_SIP_SERVER, v.as_str(), "server") {
-            notify_saved(&weak);
+            notify_saved_restart(&weak);
         }
     });
 }
@@ -363,7 +443,7 @@ fn wire_sip_username(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_username(move |v| {
         if save_text(&store, KV_SIP_USERNAME, v.as_str(), "username") {
-            notify_saved(&weak);
+            notify_saved_restart(&weak);
         }
     });
 }
@@ -372,7 +452,7 @@ fn wire_sip_password(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_password(move |v| {
         if save_text(&store, KV_SIP_PASSWORD, v.as_str(), "password") {
-            notify_saved(&weak);
+            notify_saved_restart(&weak);
         }
     });
 }
@@ -381,7 +461,7 @@ fn wire_sip_expires(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_expires(move |v| {
         if save_parsed::<u32>(&store, KV_SIP_EXPIRES, v.as_str(), "expires") {
-            notify_saved(&weak);
+            notify_saved_restart(&weak);
         }
     });
 }
@@ -390,7 +470,7 @@ fn wire_sip_stun(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_stun(move |v| {
         if save_text(&store, KV_SIP_STUN, v.as_str(), "stun") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -399,7 +479,7 @@ fn wire_sip_local_ip(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_local_ip(move |v| {
         if save_text(&store, KV_SIP_LOCAL_IP, v.as_str(), "local ip") {
-            notify_saved(&weak);
+            notify_saved_restart(&weak);
         }
     });
 }
@@ -407,8 +487,16 @@ fn wire_sip_local_ip(ui: &MainWindow, store: &Rc<Store>) {
 fn wire_sip_video_src(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_video_src(move |v| {
+        if !source_valid(v.as_str()) {
+            debug!(
+                key = KV_SIP_VIDEO_SRC,
+                value = v.as_str(),
+                "ignore invalid media source"
+            );
+            return;
+        }
         if save_text(&store, KV_SIP_VIDEO_SRC, v.as_str(), "video src") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -416,8 +504,16 @@ fn wire_sip_video_src(ui: &MainWindow, store: &Rc<Store>) {
 fn wire_sip_audio_src(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_audio_src(move |v| {
+        if !source_valid(v.as_str()) {
+            debug!(
+                key = KV_SIP_AUDIO_SRC,
+                value = v.as_str(),
+                "ignore invalid media source"
+            );
+            return;
+        }
         if save_text(&store, KV_SIP_AUDIO_SRC, v.as_str(), "audio src") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -426,7 +522,7 @@ fn wire_sip_max_width(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_max_width(move |v| {
         if save_parsed::<u32>(&store, KV_SIP_MAX_WIDTH, v.as_str(), "max width") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -435,7 +531,7 @@ fn wire_sip_ice(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_ice(move |v| {
         if save_flag(&store, KV_SIP_ICE, v, "ice") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -444,7 +540,7 @@ fn wire_sip_rtp_audio(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_rtp_audio(move |v| {
         if save_parsed::<u16>(&store, KV_SIP_RTP_AUDIO, v.as_str(), "rtp audio") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
@@ -453,14 +549,86 @@ fn wire_sip_rtp_video(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_rtp_video(move |v| {
         if save_parsed::<u16>(&store, KV_SIP_RTP_VIDEO, v.as_str(), "rtp video") {
-            notify_saved(&weak);
+            notify_saved_next(&weak);
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{KV_SIP_PASSWORD, KV_SIP_SERVER, KV_SIP_VIDEO_SRC, parse_kv, redact_kv};
+    use std::path::Path;
+
+    use super::{
+        KV_SIP_ICE, KV_SIP_MAX_WIDTH, KV_SIP_PASSWORD, KV_SIP_RTP_AUDIO, KV_SIP_SERVER,
+        KV_SIP_VIDEO_SRC, parse_kv, redact_kv, resolve_call,
+    };
+    use crate::session::GuiSipOverrides;
+    use crate::store::Store;
+
+    fn test_store() -> Store {
+        Store::open_at(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn resolve_call_uses_defaults_when_kv_empty() {
+        let store = test_store();
+        let cfg = resolve_call(&store, &GuiSipOverrides::default()).unwrap();
+        assert_eq!(cfg.max_width, 1920);
+        assert_eq!(cfg.rtp_ports.audio, 40000);
+        assert_eq!(cfg.rtp_ports.video, 40002);
+        assert!(!cfg.ice.enabled);
+        assert_eq!(cfg.ice.stun.as_deref(), Some("stun://stun.miwifi.com:3478"));
+        assert!(matches!(&cfg.audio_src, ipcam_gst::TrackSource::Mic));
+    }
+
+    #[test]
+    fn resolve_call_cli_overrides_win_over_kv() {
+        let store = test_store();
+        store.kv_set(KV_SIP_ICE, "0").unwrap();
+        let over = GuiSipOverrides {
+            max_width: Some(640),
+            ice: Some(true),
+            stun: Some(String::new()),
+            audio_rtp_port: Some(45000),
+            video_rtp_port: Some(45002),
+            ..Default::default()
+        };
+        let cfg = resolve_call(&store, &over).unwrap();
+        assert_eq!(cfg.max_width, 640);
+        assert!(cfg.ice.enabled);
+        assert_eq!(cfg.ice.stun, None);
+        assert_eq!(cfg.rtp_ports.audio, 45000);
+        assert_eq!(cfg.rtp_ports.video, 45002);
+    }
+
+    #[test]
+    fn resolve_call_rejects_invalid_media_source() {
+        let store = test_store();
+        store.kv_set(KV_SIP_VIDEO_SRC, "not-a-source").unwrap();
+        assert!(resolve_call(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn resolve_call_rejects_invalid_numeric_value() {
+        let store = test_store();
+        store.kv_set(KV_SIP_RTP_AUDIO, "not-a-port").unwrap();
+        assert!(resolve_call(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    /// 每通电话各自解析: 后一次 kv 变更不影响已取出的快照.
+    #[test]
+    fn successive_call_configs_are_isolated() {
+        let store = test_store();
+        store.kv_set(KV_SIP_MAX_WIDTH, "640").unwrap();
+        let over = GuiSipOverrides::default();
+        let first = std::sync::Arc::new(resolve_call(&store, &over).unwrap());
+
+        store.kv_set(KV_SIP_MAX_WIDTH, "800").unwrap();
+        let second = std::sync::Arc::new(resolve_call(&store, &over).unwrap());
+
+        assert_eq!(first.max_width, 640);
+        assert_eq!(second.max_width, 800);
+    }
 
     #[test]
     fn parse_kv_empty_or_blank_uses_default_without_warning() {

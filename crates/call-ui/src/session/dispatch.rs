@@ -3,7 +3,6 @@
 //! re-INVITE 路由; 通话三键 (Hangup/Accept/Reject) 经槽位转发给通话任务.
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 
 use ipcam_gst::VideoFrameSink;
 use ipcam_sip::{CallRoutes, SipClient};
@@ -13,14 +12,15 @@ use rsipstack::sip as rsip;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::app::UiEvent;
+use crate::app::{Notice, NoticeKind, UiEvent};
 use crate::bridge::{UiHandle, WorkerCmd};
 
 use super::incoming;
 use super::outgoing;
-use super::types::{CallBase, CallCtlTx, DialPrep, GuiSipConfig, caller_from_request};
+use super::types::{CallBase, CallCtlTx, DialPrep, GuiSipOverrides, caller_from_request};
 
-/// 来电入口工厂: 占线直接 486, 否则占槽 + 登记 re-INVITE 路由 + spawn 通话任务
+/// 来电入口工厂: 配置读取/占线检查通过后占槽 + 登记 re-INVITE 路由 +
+/// spawn 通话任务; 配置非法回 480, 占线回 486.
 ///
 /// ```mermaid
 /// sequenceDiagram
@@ -48,7 +48,7 @@ use super::types::{CallBase, CallCtlTx, DialPrep, GuiSipConfig, caller_from_requ
 /// * `routes`: re-INVITE 路由表 (登记 update_tx)
 /// * `ui`: 事件回投句柄, 透传给被叫通话任务
 /// * `tap`: 视频帧回调, 透传给被叫通话任务
-/// * `cfg`: SIP 服务器账号与本机媒体源配置
+/// * `overrides`: CLI 覆盖项, 每通电话现读 kv 时保持 `CLI > kv > 默认`
 /// * `local`: 本机 IPv4 (SDP 与 contact 用)
 ///
 /// returns: impl Fn(InviteDialog) + Send + Sync — 交给
@@ -64,43 +64,56 @@ pub fn make_incoming_handler(
     routes: CallRoutes,
     ui: UiHandle,
     tap: VideoFrameSink,
-    cfg: Arc<GuiSipConfig>,
+    overrides: GuiSipOverrides,
     local: Ipv4Addr,
 ) -> impl Fn(InviteDialog) + Send + Sync {
     move |dialog: InviteDialog| {
         let caller = caller_from_request(&dialog.initial_request());
-        {
-            let mut guard = call_ctl_tx.lock();
-            if guard.is_some() {
-                warn!(%caller, "busy, rejecting new incoming call with 486");
-                drop(guard);
-                if let Err(e) = dialog.reject(Some(rsip::StatusCode::BusyHere), None) {
-                    warn!(error = %e, "486 reject failed");
+        let call = match overrides.load_call_config() {
+            Ok(call) => call,
+            Err(e) => {
+                notify_call_config_error(&ui, &e);
+                if let Err(reject) =
+                    dialog.reject(Some(rsip::StatusCode::TemporarilyUnavailable), None)
+                {
+                    warn!(error = %reject, "reject incoming after call config error failed");
                 }
                 return;
             }
-            let (ctl_tx, answer_ctl_rx) = mpsc::channel(4);
-            *guard = Some(ctl_tx);
-            let (update_tx, update_rx) = mpsc::channel(4);
-            routes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(dialog.id(), update_tx);
+        };
 
-            let call_ctl_tx = call_ctl_tx.clone();
-            let routes = routes.clone();
-            let ctx = CallBase {
-                cfg: cfg.clone(),
-                ui: ui.clone(),
-                tap: tap.clone(),
-                local,
-                call_answer_ctl_rx: answer_ctl_rx,
-                update_rx,
-            };
-            tokio::spawn(async move {
-                incoming::handle_incoming(dialog, ctx, call_ctl_tx, routes).await;
-            });
+        let mut guard = call_ctl_tx.lock();
+        if guard.is_some() {
+            warn!(%caller, "busy, rejecting new incoming call with 486");
+            drop(guard);
+            if let Err(e) = dialog.reject(Some(rsip::StatusCode::BusyHere), None) {
+                warn!(error = %e, "486 reject failed");
+            }
+            return;
         }
+        let (ctl_tx, answer_ctl_rx) = mpsc::channel(4);
+        *guard = Some(ctl_tx);
+        let (update_tx, update_rx) = mpsc::channel(4);
+        routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dialog.id(), update_tx);
+
+        let call_ctl_tx = call_ctl_tx.clone();
+        let routes = routes.clone();
+        drop(guard);
+
+        let ctx = CallBase {
+            call,
+            ui: ui.clone(),
+            tap: tap.clone(),
+            local,
+            call_answer_ctl_rx: answer_ctl_rx,
+            update_rx,
+        };
+        tokio::spawn(async move {
+            incoming::handle_incoming(dialog, ctx, call_ctl_tx, routes).await;
+        });
     }
 }
 
@@ -132,7 +145,7 @@ pub fn make_incoming_handler(
 /// * `routes`: re-INVITE 路由表 (Dial 登记 update_tx)
 /// * `ui`: 事件回投句柄 (失败原因上报)
 /// * `tap`: 视频帧回调, 透传给主叫任务
-/// * `cfg`: SIP 服务器账号与本机媒体源配置
+/// * `overrides`: CLI 覆盖项, 每通电话现读 kv 时保持 `CLI > kv > 默认`
 /// * `local`: 本机 IPv4 (SDP 与 contact 用)
 ///
 /// returns: ()
@@ -152,13 +165,21 @@ pub fn handle_cmd(
     routes: &CallRoutes,
     ui: &UiHandle,
     tap: &VideoFrameSink,
-    cfg: &Arc<GuiSipConfig>,
+    overrides: &GuiSipOverrides,
     local: Ipv4Addr,
 ) {
     info!(?cmd, "current deal");
     match cmd {
         // Dial: prepare_dial 占槽后 spawn 主叫任务, 把 call_answer_ctl_rx 传入监听 Hangup
         WorkerCmd::Dial(number) => {
+            // 配置读取放在占槽前: 配置坏时直接报 UI, 不留下占线槽位.
+            let call = match overrides.load_call_config() {
+                Ok(call) => call,
+                Err(e) => {
+                    notify_call_config_error(ui, &e);
+                    return;
+                }
+            };
             // prepare_dial: 占线检查 + callee_uri 解析 + 创建 call_answer_ctl_rx 通道
             let Some((callee, call_answer_ctl_rx)) = prepare_dial(client, &number, call_ctl_tx, ui)
             else {
@@ -178,7 +199,7 @@ pub fn handle_cmd(
                     routes: routes.clone(),
                     update_tx,
                     base: CallBase {
-                        cfg: cfg.clone(),
+                        call,
                         ui: ui.clone(),
                         tap: tap.clone(),
                         local,
@@ -250,4 +271,12 @@ fn prepare_dial(
     *guard = Some(call_ctl_tx_to_send); // 占槽
     drop(guard);
     Some((callee, call_answer_ctl_rx))
+}
+
+/// 通话配置读取/解析失败: 通知 UI, 由调用方拒绝来电或中止拨号.
+fn notify_call_config_error(ui: &UiHandle, err: &anyhow::Error) {
+    warn!(error = %err, "invalid SIP call config, call aborted");
+    ui.post(UiEvent::Notify(
+        Notice::error(NoticeKind::Raw).with_detail(format!("通话配置无效: {err}")),
+    ));
 }

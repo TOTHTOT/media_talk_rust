@@ -20,14 +20,15 @@ use crate::app::UiEvent;
 use crate::bridge::{UiHandle, WorkerCmd};
 
 use super::dispatch::{handle_cmd, make_incoming_handler};
-use super::types::{CallCtlTx, GuiSipConfig};
+use super::types::{CallCtlTx, GuiSipOverrides, SipIdentity};
 
 /// 启动 SIP worker 线程: 独立线程跑自己的 tokio runtime, 注册常驻,
 /// UI 命令逐条处理, 事件经 UiHandle 回投主线程.
 ///
 /// # Arguments
 ///
-/// * `cfg`: SIP 服务器账号与本机媒体源配置
+/// * `identity`: 注册身份 (server/账号/密码/expires/local_ip), 只在启动时使用
+/// * `overrides`: CLI 覆盖项, 每通电话读取 kv 时保持覆盖优先级
 /// * `cmd_rx`: UI 命令接收端 (bridge::cmd_channel 的另一半); 通道关闭
 ///   (UI 窗口已关) 即触发 worker 收尾退出
 /// * `ui`: 事件回投句柄, worker 各阶段经它 post UiEvent 更新界面
@@ -42,7 +43,8 @@ use super::types::{CallCtlTx, GuiSipConfig};
 ///
 /// ```
 pub fn spawn(
-    cfg: GuiSipConfig,
+    identity: SipIdentity,
+    overrides: GuiSipOverrides,
     cmd_rx: UnboundedReceiver<WorkerCmd>,
     ui: UiHandle,
     tap: VideoFrameSink,
@@ -55,7 +57,7 @@ pub fn spawn(
                 return;
             }
         };
-        if let Err(e) = rt.block_on(run(cfg, cmd_rx, ui, tap)) {
+        if let Err(e) = rt.block_on(run(identity, overrides, cmd_rx, ui, tap)) {
             warn!(error = %e, "SIP worker error, exiting");
         }
     };
@@ -71,7 +73,7 @@ pub fn spawn(
 ///
 /// # Arguments
 ///
-/// * `cfg`: SIP 服务器账号与本机媒体源配置
+/// * `identity`: SIP 注册身份 (构造 client 用)
 /// * `ui`: 事件回投句柄 (client 构造失败上报)
 ///
 /// returns: Result<(SipClient, Digest 鉴权凭据, dialog 状态发送端, 状态接收端, 本机 IPv4)>
@@ -82,7 +84,7 @@ pub fn spawn(
 ///
 /// ```
 async fn setup(
-    cfg: &GuiSipConfig,
+    identity: &SipIdentity,
     ui: &UiHandle,
 ) -> Result<(
     SipClient,
@@ -91,18 +93,18 @@ async fn setup(
     DialogStateReceiver,
     Ipv4Addr,
 )> {
-    let local = match cfg.local_ip {
+    let local = match identity.local_ip {
         Some(ip) => ip,
         None => ipcam_sip::local_ipv4()?,
     };
     let client_addr = SocketAddr::V4(SocketAddrV4::new(local, 0));
     let config = SipClientConfig::new(
-        cfg.username.clone(),
-        cfg.username.clone(),
-        cfg.password.clone(),
-        cfg.server,
+        identity.username.clone(),
+        identity.username.clone(),
+        identity.password.clone(),
+        identity.server,
         client_addr,
-        Some(cfg.expires),
+        Some(identity.expires),
     );
     let credential = config.to_credential();
     let client = match SipClient::new(config, CancellationToken::new()).await {
@@ -124,7 +126,8 @@ async fn setup(
 ///
 /// # Arguments
 ///
-/// * `cfg`: SIP 服务器账号与本机媒体源配置
+/// * `identity`: 注册身份 (启动时构造 `SipClient`)
+/// * `overrides`: CLI 覆盖项, 每通电话读取 kv 时保持覆盖优先级
 /// * `cmd_rx`: UI 命令接收端, channel 关闭时 worker 退出
 /// * `ui`: 事件回投句柄
 /// * `tap`: 视频帧回调
@@ -137,23 +140,23 @@ async fn setup(
 ///
 /// ```
 async fn run(
-    cfg: GuiSipConfig,
+    identity: SipIdentity,
+    overrides: GuiSipOverrides,
     mut cmd_rx: UnboundedReceiver<WorkerCmd>,
     ui: UiHandle,
     tap: VideoFrameSink,
 ) -> Result<()> {
-    let (client, credential, state_sender, state_receiver, local) = setup(&cfg, &ui).await?;
+    let (client, credential, state_sender, state_receiver, local) = setup(&identity, &ui).await?;
 
     let routes: CallRoutes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let call_ctl_tx: CallCtlTx = Arc::new(parking_lot::Mutex::new(None));
-    let cfg = Arc::new(cfg);
 
     let on_incoming_call = make_incoming_handler(
         call_ctl_tx.clone(),
         routes.clone(),
         ui.clone(),
         tap.clone(),
-        cfg.clone(),
+        overrides.clone(),
         local,
     );
     let on_update = {
@@ -163,7 +166,7 @@ async fn run(
         }
     };
 
-    info!(server = %cfg.server, username = %cfg.username, "SIP worker started");
+    info!(server = %identity.server, username = %identity.username, "SIP worker started");
 
     let mut reg = Box::pin(client.process_register());
     let mut incoming = Box::pin(client.run_incoming_loop(&state_sender));
@@ -219,7 +222,7 @@ async fn run(
                     info!("UI command channel closed, worker exiting");
                     break;
                 };
-                handle_cmd(cmd, &client, &credential, &state_sender, &call_ctl_tx, &routes, &ui, &tap, &cfg, local);
+                handle_cmd(cmd, &client, &credential, &state_sender, &call_ctl_tx, &routes, &ui, &tap, &overrides, local);
             }
         }
     }

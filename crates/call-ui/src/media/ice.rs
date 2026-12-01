@@ -11,7 +11,7 @@ use ipcam_gst::{
 use ipcam_ice::IceAgent;
 use tracing::warn;
 
-use crate::session::types::GuiSipConfig;
+use crate::session::types::CallConfig;
 
 /// 一路 ICE 通话媒体: 音频 agent 必选, 视频 agent 可选.
 pub struct IceCallMedia {
@@ -26,7 +26,7 @@ impl IceCallMedia {
         video_agent: Option<IceAgent>,
         audio_agent: IceAgent,
         codecs: IceCodecs,
-        cfg: &GuiSipConfig,
+        cfg: &CallConfig,
         tap: &VideoFrameSink,
     ) -> Result<Self, ipcam_gst::GstStreamError> {
         let video_src = if video_agent.is_some() {

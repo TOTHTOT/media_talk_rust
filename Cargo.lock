@@ -849,6 +849,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "directories",
+ "i-slint-backend-testing",
  "i-slint-core",
  "ipcam-core",
  "ipcam-discovery",

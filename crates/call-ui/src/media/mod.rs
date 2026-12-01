@@ -25,7 +25,7 @@ use ipcam_sip::negotiate;
 use ipcam_sip::sdp::{OfferMedias, PeerMedias, parse_offer_all};
 use tracing::{info, warn};
 
-use crate::session::types::{GuiSipConfig, RecvSockets, RtpPorts};
+use crate::session::types::{CallConfig, RecvSockets, RtpPorts};
 
 pub(crate) use ice::{IceCallMedia, ice_audio_recv};
 pub(crate) use ipcam_gst::IceCodecs;
@@ -99,7 +99,7 @@ impl MediaHandles {
     /// ```
     fn new(
         recv_ports: RtpPorts,
-        cfg: &GuiSipConfig,
+        cfg: &CallConfig,
         tap: VideoFrameSink,
         plan: MediaPlan,
         sockets: RecvSockets,
@@ -377,7 +377,7 @@ pub fn start_incoming(
     offer: &OfferMedias,
     recv_ports: RtpPorts,
     sockets: RecvSockets,
-    cfg: &GuiSipConfig,
+    cfg: &CallConfig,
     tap: &VideoFrameSink,
 ) -> Option<CallMedia> {
     Some(CallMedia::Rtp(MediaHandles::new(
@@ -410,7 +410,7 @@ pub fn start_outgoing(
     peers: &PeerMedias,
     rtp_ports: &RtpPorts,
     sockets: RecvSockets,
-    cfg: &GuiSipConfig,
+    cfg: &CallConfig,
     tap: &VideoFrameSink,
 ) -> Option<CallMedia> {
     // 收端编码: answer 收窄成什么就收什么, 不支持的那路不收

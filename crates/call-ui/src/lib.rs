@@ -66,9 +66,10 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     let store = persist::open_store()?;
     persist::backfill_call_log(&app, &store);
     // SIP 设置合成: CLI 覆盖 > kv > 内置默认 (kv 缺失播种默认), 状态栏账号
-    // 信息取自合成结果, cfg 随后 move 进 SIP worker
+    // 信息取自合成结果; 通话配置由 worker 每通现读.
     let cfg = sip_settings::resolve(&store, &over)?;
     ui.set_account(format!("{}@{}", cfg.username, cfg.server.ip()).into());
+    let identity = cfg.identity();
 
     let handle = bridge::UiHandle::new(ui.as_weak(), app.clone());
     let weather_timer = setup_weather(&ui, &store, handle.clone());
@@ -91,7 +92,7 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     let tap = video::make_frame_sink(ui.as_weak());
     let (ice_ctl, _ice_worker) = setup_ice(&ui, &store, &cfg, handle.clone(), tap.clone())?;
     setup_sip_ui(&ui, &cfg);
-    let worker = session::spawn(cfg, cmd_rx, handle.clone(), tap.clone())?;
+    let worker = session::spawn(identity, over, cmd_rx, handle.clone(), tap.clone())?;
 
     // UI 回调 → 状态机决策 → Effect 翻译 worker 命令 → 刷属性
     let monitor = std::rc::Rc::new(std::cell::RefCell::new(camera::MonitorController::new()));

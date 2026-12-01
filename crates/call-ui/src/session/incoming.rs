@@ -17,7 +17,8 @@ use super::call_loop::{call_loop, finish_call};
 use super::ice::{self, LocalIce};
 use super::types::INCOMING_TIMEOUT;
 use super::types::{
-    CallBase, CallCtlTx, CallRoutes, RecvSockets, RtpPorts, WorkerCmd, caller_from_request,
+    CallBase, CallCtlTx, CallGuard, CallRoutes, RecvSockets, RtpPorts, WorkerCmd,
+    caller_from_request,
 };
 use crate::app::UiEvent;
 use crate::bridge::UiHandle;
@@ -47,9 +48,11 @@ pub(super) async fn handle_incoming(
     call_ctl_tx: CallCtlTx,
     routes: CallRoutes,
 ) {
+    let mut guard = CallGuard::new(call_ctl_tx);
+    guard.watch_route(routes, dialog.id());
     let res = incoming_inner(&dialog, &mut ctx).await;
-    routes.lock().unwrap().remove(&dialog.id());
-    finish_call(&ctx.ui, &call_ctl_tx, "incoming call", res);
+    finish_call(&ctx.ui, "incoming call", res);
+    guard.clear();
 }
 
 /// 来电等待用户操作的决定: 接听 / 拒接 (带 SIP 状态码) / 对端取消
@@ -178,7 +181,7 @@ fn select_incoming_ice_codecs(offer: &OfferMedias) -> Option<media::IceCodecs> {
 }
 
 async fn prepare_incoming_ice(ctx: &CallBase, want_video: bool) -> Option<LocalIce> {
-    match ice::prepare(ctx.local, ctx.cfg.ice.stun.clone(), false, want_video).await {
+    match ice::prepare(ctx.local, ctx.call.ice.stun.clone(), false, want_video).await {
         Ok(local) => Some(local),
         Err(e) => {
             warn!(error = %e, "ICE setup failed, using plain RTP");
@@ -312,14 +315,14 @@ fn plan_plain_rtp(
     ctx: &CallBase,
     offer: &OfferMedias,
 ) -> Result<IncomingMediaPlan> {
-    let (ports, sockets) = match super::types::bind_recv_sockets(ctx.local, Some(ctx.cfg.rtp_ports))
-    {
-        Ok(ok) => ok,
-        Err(e) => {
-            let _ = dialog.reject(Some(rsip::StatusCode::TemporarilyUnavailable), None);
-            return Err(e.into());
-        }
-    };
+    let (ports, sockets) =
+        match super::types::bind_recv_sockets(ctx.local, Some(ctx.call.rtp_ports)) {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = dialog.reject(Some(rsip::StatusCode::TemporarilyUnavailable), None);
+                return Err(e.into());
+            }
+        };
     let (audio, video, answer) = negotiate::build_answer(
         offer,
         IpAddr::V4(ctx.local),
@@ -354,7 +357,7 @@ async fn start_incoming_media(
         offer,
         plan.rtp_ports,
         plan.sockets.expect("plain RTP path bound sockets"),
-        &ctx.cfg,
+        &ctx.call,
         &ctx.tap,
     ))
 }
@@ -367,7 +370,7 @@ async fn activate_incoming_ice(
     codecs: media::IceCodecs,
 ) -> Result<Option<media::CallMedia>> {
     let offer_text = String::from_utf8_lossy(offer_body);
-    match ice::activate(local, offer_text.as_ref(), &ctx.cfg, &ctx.tap, codecs).await {
+    match ice::activate(local, offer_text.as_ref(), &ctx.call, &ctx.tap, codecs).await {
         Ok(media) => Ok(Some(media::CallMedia::Ice(media))),
         Err(e) => {
             // answer 已经宣称 ICE, 无法再回退普通 RTP; 先 BYE 再报错,

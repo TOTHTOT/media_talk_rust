@@ -8,6 +8,7 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 /// (通话结束/监控停止) 必须调本函数复位. 两个消费页 (in_call/monitor) 的
 /// Image 都包在黑底 Rectangle 里, 设空 Image 即恢复黑屏
 pub fn clear_frame(ui: &crate::MainWindow) {
+    tracing::debug!("clear video-frame");
     ui.set_video_frame(Image::default());
 }
 

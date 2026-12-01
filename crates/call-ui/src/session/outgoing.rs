@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use ipcam_sip::sdp::{PT_OPUS, PT_PCMA, PT_PCMU, PeerMedias, build_av_offer, parse_answer_all};
-use rsipstack::dialog::DialogId;
 use rsipstack::dialog::authenticate::Credential;
 use rsipstack::dialog::dialog::{DialogState, DialogStateSender};
 use rsipstack::dialog::dialog_layer::DialogLayer;
@@ -18,7 +17,9 @@ use tracing::{info, warn};
 
 use super::call_loop::{call_loop, finish_call};
 use super::ice::{self, LocalIce};
-use super::types::{CallBase, CallCtlTx, CallRoutes, RecvSockets, RtpPorts, UpdateMsg, WorkerCmd};
+use super::types::{
+    CallBase, CallCtlTx, CallGuard, CallRoutes, RecvSockets, RtpPorts, UpdateMsg, WorkerCmd,
+};
 use crate::app::UiEvent;
 use crate::media;
 
@@ -45,13 +46,14 @@ pub(super) async fn handle_outgoing(
     slot: CallCtlTx,
     mut ctx: OutgoingCtx,
 ) {
-    let res = outgoing_inner(dialog_layer, state_sender, &mut ctx).await;
+    let mut guard = CallGuard::new(slot);
+    let res = outgoing_inner(dialog_layer, state_sender, &mut guard, &mut ctx).await;
     finish_call(
         &ctx.base.ui,
-        &slot,
         &format!("outgoing call to {}", ctx.number),
         res,
     );
+    guard.clear();
 }
 
 /// Outgoing call context: packed at spawn, shared across the entire call lifecycle.
@@ -68,19 +70,6 @@ pub(crate) struct OutgoingCtx {
     pub(super) update_tx: mpsc::Sender<UpdateMsg>,
     /// 主被叫公共部分 (配置/UI/tap/本机 IP/控制与更新通道)
     pub(super) base: CallBase,
-}
-
-/// re-INVITE 路由登记 guard: drop 时自动从路由表摘除, 保证任意退出路径
-/// (被拒/失败/BYE/本地挂断) 都不留死路由
-struct RouteGuard {
-    routes: CallRoutes,
-    id: DialogId,
-}
-
-impl Drop for RouteGuard {
-    fn drop(&mut self) {
-        self.routes.lock().unwrap().remove(&self.id);
-    }
 }
 
 /// 主叫在 INVITE 前准备好的媒体传输方式.
@@ -103,10 +92,10 @@ struct OutgoingOffer {
 /// 准备 offer: ICE 开启时先建 agent 收集候选并写进 SDP, 否则绑定普通
 /// RTP socket. ICE 任一步失败都回退普通 RTP, 不让呼叫建立卡死.
 async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
-    if ctx.base.cfg.ice.enabled {
+    if ctx.base.call.ice.enabled {
         let local = ice::prepare(
             ctx.base.local,
-            ctx.base.cfg.ice.stun.clone(),
+            ctx.base.call.ice.stun.clone(),
             true, // 主叫 = offerer = controlling
             true, // 本端 offer 固定带 H264 视频路
         )
@@ -129,7 +118,10 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
         });
     }
 
-    let (ports, sockets) = super::types::bind_recv_sockets(ctx.base.local, None)?;
+    // 主叫/被叫都先试配置端口; 被同机进程占用时 bind_recv_sockets
+    // 回退临时端口 (绑非 0 端口不带 SO_REUSEADDR, 冲突会真实报错).
+    let (ports, sockets) =
+        super::types::bind_recv_sockets(ctx.base.local, Some(ctx.base.call.rtp_ports))?;
     let offer = build_av_offer(
         IpAddr::V4(ctx.base.local),
         ports.audio,
@@ -150,6 +142,7 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
 ///
 /// * `dialog_layer`: SIP dialog 层, 构造 INVITE 用
 /// * `state_sender`: dialog 状态发送端, 供 run_dialog_state_loop 接收事件用
+/// * `guard`: 通话退出清理 (占线槽位 / re-INVITE 路由)
 /// * `ctx`: 主叫通话上下文 (含被叫 URI / 凭据 / RTP socket / 配置)
 ///
 /// returns: Result<String> — Ok 为结束原因 ("peer hung up" / "local hung up" /
@@ -163,6 +156,7 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
 async fn outgoing_inner(
     dialog_layer: Arc<DialogLayer>,
     state_sender: DialogStateSender,
+    guard: &mut CallGuard,
     ctx: &mut OutgoingCtx,
 ) -> Result<String> {
     // 媒体准备: ICE 开启时先 gather 并写进 offer; 否则普通 RTP socket
@@ -211,16 +205,7 @@ async fn outgoing_inner(
     // 登记 re-INVITE 路由 (用 INVITE 完成后的 confirmed dialog id, 与
     // dialog 层 re-key 一致): 对端 (如 Linphone 接通后开视频) 发来的
     // re-INVITE 才能经 forward_update 转进下面的通话 loop
-    let _route = {
-        ctx.routes
-            .lock()
-            .unwrap()
-            .insert(dialog_id.clone(), ctx.update_tx.clone());
-        RouteGuard {
-            routes: ctx.routes.clone(),
-            id: dialog_id,
-        }
-    };
+    guard.register_route(ctx.routes.clone(), dialog_id, ctx.update_tx.clone());
 
     let peers = parse_answer_all(resp.body())?;
     ctx.base.ui.post(UiEvent::Confirmed {
@@ -255,7 +240,7 @@ async fn activate_outgoing_media(
     match setup.transport {
         OutgoingTransport::Rtp { ports, sockets } => Ok((
             ports,
-            media::start_outgoing(peers, &ports, sockets, &ctx.base.cfg, &ctx.base.tap),
+            media::start_outgoing(peers, &ports, sockets, &ctx.base.call, &ctx.base.tap),
         )),
         OutgoingTransport::Ice { ports, local } => {
             activate_outgoing_ice(peers, answer_body, ctx, ports, local).await
@@ -274,12 +259,19 @@ async fn activate_outgoing_ice(
         warn!("answer did not select Opus for ICE, falling back to plain RTP");
         drop(local);
         let (bound, sockets) = super::types::bind_recv_sockets(ctx.base.local, Some(ports))?;
-        let media = media::start_outgoing(peers, &bound, sockets, &ctx.base.cfg, &ctx.base.tap);
+        let media = media::start_outgoing(peers, &bound, sockets, &ctx.base.call, &ctx.base.tap);
         return Ok((bound, media));
     };
     let answer = String::from_utf8_lossy(answer_body);
     let media = media::CallMedia::Ice(
-        ice::activate(local, answer.as_ref(), &ctx.base.cfg, &ctx.base.tap, codecs).await?,
+        ice::activate(
+            local,
+            answer.as_ref(),
+            &ctx.base.call,
+            &ctx.base.tap,
+            codecs,
+        )
+        .await?,
     );
     Ok((ports, Some(media)))
 }

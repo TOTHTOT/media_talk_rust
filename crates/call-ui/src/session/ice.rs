@@ -18,7 +18,7 @@ use ipcam_sip::negotiate;
 use ipcam_sip::sdp::{OfferMedias, PT_H264, PT_OPUS, PeerMedias};
 use tracing::info;
 
-use super::types::{GuiSipConfig, RtpPorts};
+use super::types::{CallConfig, RtpPorts};
 use crate::media::{IceCallMedia, IceCodecs};
 
 /// 建立阶段候选收集上限: 超时也接受已收集到的 host 候选, 不让 STUN
@@ -132,7 +132,7 @@ impl LocalIce {
 
     /// 起 nicesink/nicesrc 媒体管线 (agent 所有权移入媒体句柄).
     /// 未协商视频时视频 agent 在这里关闭, 不进媒体管线.
-    pub fn into_media(mut self, cfg: &GuiSipConfig, tap: &VideoFrameSink) -> Result<IceCallMedia> {
+    pub fn into_media(mut self, cfg: &CallConfig, tap: &VideoFrameSink) -> Result<IceCallMedia> {
         let audio = self
             .audio_agent
             .take()
@@ -376,7 +376,7 @@ fn push_media_transport_attrs(out: &mut String, mid: Option<&str>, rtcp_mux: boo
 pub async fn activate(
     mut local: LocalIce,
     remote_sdp: &str,
-    cfg: &GuiSipConfig,
+    cfg: &CallConfig,
     tap: &VideoFrameSink,
     codecs: IceCodecs,
 ) -> Result<IceCallMedia> {

@@ -1,14 +1,16 @@
 //! 主被叫共用的通话期逻辑: 已接通通话 loop (对端 BYE / 本地挂断 /
-//! re-INVITE 重协商) 与通话任务收尾 (结果映射 UI 事件 + 清占线槽位).
+//! re-INVITE 重协商) 与通话任务收尾 (结果映射 UI 事件).
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use anyhow::Result;
+use rsipstack::dialog::dialog::DialogState;
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use super::types::{CallCtlTx, RtpPorts, UpdateMsg, WorkerCmd};
+use super::types::{RtpPorts, UpdateMsg, WorkerCmd};
 use crate::app::UiEvent;
 use crate::bridge::UiHandle;
 use crate::media;
@@ -38,6 +40,13 @@ pub(super) async fn call_loop(
         tokio::select! {
             _ = dialog.cancel_token().cancelled() => {
                 break "peer hung up".to_string();
+            }
+            // 兜底: 被叫的早期 dialog clone 在 re-key/remove 后 cancel token
+            // 未必会触发; 直接看 dialog 状态, 避免对端 BYE 后 UI 永远停在通话页.
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if matches!(dialog.state(), DialogState::Terminated(..)) {
+                    break "peer hung up".to_string();
+                }
             }
             ctl = ctl_rx.recv() => {
                 match ctl {
@@ -69,18 +78,16 @@ pub(super) async fn call_loop(
 }
 
 /// 通话任务收尾: inner 结果映射成 UI 事件 (Ok → Terminated, Err →
-/// warn 日志 + Failed), 最后清占线槽位释放呼叫能力. 路由摘除由调用
-/// 方自理 (被叫手动 remove, 主叫靠 RouteGuard).
+/// warn 日志 + Failed). 占线槽位与路由由 `CallGuard` 在任务退出时统一清理.
 ///
 /// # Arguments
 ///
 /// * `ui`: UI 事件回投句柄
-/// * `slot`: 通话占线槽位
 /// * `desc`: 通话描述 (失败日志用, 如 "incoming call" / "outgoing call to 1001")
 /// * `res`: 通话 inner 流程结果, Ok 为正常结束原因, Err 为失败
 ///
 /// returns: ()
-pub(super) fn finish_call(ui: &UiHandle, slot: &CallCtlTx, desc: &str, res: Result<String>) {
+pub(super) fn finish_call(ui: &UiHandle, desc: &str, res: Result<String>) {
     match res {
         Ok(reason) => ui.post(UiEvent::Terminated { reason }),
         Err(e) => {
@@ -90,5 +97,4 @@ pub(super) fn finish_call(ui: &UiHandle, slot: &CallCtlTx, desc: &str, res: Resu
             });
         }
     }
-    *slot.lock() = None;
 }
