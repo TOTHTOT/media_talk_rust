@@ -2,7 +2,7 @@
 //! `SessionDescription` 的 `Display`/`FromStr` 给 round-trip 保证.
 
 use anyhow::{Result, anyhow};
-use ipcam_core::AudioCodec;
+use ipcam_core::{AudioCodec, VideoCodec};
 use sdp_rs::lines::attribute::Rtpmap;
 use sdp_rs::lines::common::{Addrtype, Nettype};
 use sdp_rs::lines::connection::ConnectionAddress;
@@ -30,21 +30,60 @@ pub fn build_av_offer(
     audio_pts: &[u8],
 ) -> SessionDescription {
     let mut sdp = build_audio_offer(local_ip, audio_port, audio_pts);
-    sdp.media_descriptions
-        .push(video_media_description(video_port, PT_H264, None));
+    sdp.media_descriptions.push(video_media_description(
+        video_port,
+        PT_H264,
+        None,
+        VideoCodec::H264,
+        true,
+    ));
     sdp
 }
 
-/// H264 视频媒体描述. offer/answer 结构相同, 只有 pt 和 fmtp 不同.
+/// 视频媒体描述. offer/answer 结构相同, 只有 pt/codec/fmtp/方向不同.
 /// `fmtp`: answer 传对端 offer 选中编码的 fmtp 参数原样回显 (packetization-mode
 /// 等对端按 answer 理解收发模式, 不回显容易协商错位); 没传时用默认值.
 ///
-/// 默认 fmtp `profile-level-id=42e01f` 不写 packetization-mode = mode 0
+/// 默认 H264 fmtp `profile-level-id=42e01f` 不写 packetization-mode = mode 0
 /// (单 NAL 模式): 门口机 / 室内机的 RTP 接收器不认 FU-A 分片, 实测
 /// Linphone mode 0 能出画面而 mode 1 黑屏. 代价是片源必须切成 < MTU 的
 /// slice (rtp_send 的测试片源已按 slice-max-size=1300 重编码).
-pub(crate) fn video_media_description(port: u16, pt: u8, fmtp: Option<&str>) -> MediaDescription {
-    let fmtp_params = fmtp.unwrap_or("profile-level-id=42e01f");
+///
+/// `sendrecv=false` 用于 H265-only 对端: 本端只有 H264 编码器, 收 H265
+/// 但不发视频, answer 必须写 `a=recvonly`, 不能假装 sendrecv.
+pub(crate) fn video_media_description(
+    port: u16,
+    pt: u8,
+    fmtp: Option<&str>,
+    codec: VideoCodec,
+    sendrecv: bool,
+) -> MediaDescription {
+    let encoding_name = match codec {
+        VideoCodec::H265 => "H265",
+        _ => "H264",
+    };
+    let default_fmtp = match codec {
+        VideoCodec::H265 => None,
+        _ => Some("profile-level-id=42e01f"),
+    };
+    let fmtp_params = fmtp.or(default_fmtp);
+    let mut attributes = vec![Attribute::Rtpmap(Rtpmap {
+        payload_type: pt as u32,
+        encoding_name: encoding_name.into(),
+        clock_rate: 90000,
+        encoding_params: None,
+    })];
+    if let Some(fmtp_params) = fmtp_params {
+        attributes.push(Attribute::Other(
+            "fmtp".into(),
+            Some(format!("{pt} {fmtp_params}")),
+        ));
+    }
+    attributes.push(if sendrecv {
+        Attribute::Sendrecv
+    } else {
+        Attribute::Recvonly
+    });
     MediaDescription {
         media: Media {
             media: MediaType::Video,
@@ -57,16 +96,7 @@ pub(crate) fn video_media_description(port: u16, pt: u8, fmtp: Option<&str>) -> 
         connections: vec![],
         bandwidths: vec![],
         key: None,
-        attributes: vec![
-            Attribute::Rtpmap(Rtpmap {
-                payload_type: pt as u32,
-                encoding_name: "H264".into(),
-                clock_rate: 90000,
-                encoding_params: None,
-            }),
-            Attribute::Other("fmtp".into(), Some(format!("{pt} {fmtp_params}"))),
-            Attribute::Sendrecv,
-        ],
+        attributes,
     }
 }
 
@@ -479,6 +509,8 @@ pub fn build_av_answer(
         video_port,
         selected_video_pt,
         selected_video_fmtp,
+        VideoCodec::H264,
+        true,
     ));
     sdp
 }

@@ -58,7 +58,11 @@ pub fn pick_audio(
     picked
 }
 
-/// 视频同上, 多带回选中编码的 fmtp (answer 要回显, 见 build_answer).
+/// 视频协商: 优先 H264, 否则取第一个本端支持的编码.
+///
+/// 这不是 SDP 的顺序要求, 而是本端能力约束: 发送链只有 H264, 对端同时
+/// 给 H264/H265 时选 H264 才能 `sendrecv`; 选 H265 只能 `recvonly`.
+/// H265-only offer 仍接受, answer 标 `recvonly` (只收不发).
 ///
 /// # Arguments
 ///
@@ -77,14 +81,22 @@ pub fn pick_video(
     pred: impl Fn(&str) -> Option<VideoCodec>,
 ) -> Option<(u8, VideoCodec, Option<String>)> {
     let v = offer.video.as_ref()?;
-    let picked = v
-        .codecs
-        .iter()
-        .find_map(|c| pred(&c.codec).map(|vc| (c.payload_type, vc, c.fmtp.clone())));
-    if picked.is_none() {
+    let mut fallback = None;
+    for c in &v.codecs {
+        let Some(codec) = pred(&c.codec) else {
+            continue;
+        };
+        if codec == VideoCodec::H264 {
+            return Some((c.payload_type, codec, c.fmtp.clone()));
+        }
+        if fallback.is_none() {
+            fallback = Some((c.payload_type, codec, c.fmtp.clone()));
+        }
+    }
+    if fallback.is_none() {
         warn!(codecs = ?v.codecs, "no supported video codec in offer");
     }
-    picked
+    fallback
 }
 
 /// pick_audio + pick_video 的组合, 用于 fingerprint 比对.
@@ -141,10 +153,12 @@ pub fn build_answer(
     }
     if let Some(ov) = &offer.video {
         match &video {
-            Some((pt, _, fmtp)) => sdp.media_descriptions.push(video_media_description(
+            Some((pt, codec, fmtp)) => sdp.media_descriptions.push(video_media_description(
                 video_port,
                 *pt,
                 fmtp.as_deref(),
+                *codec,
+                *codec == VideoCodec::H264,
             )),
             None => sdp
                 .media_descriptions
@@ -254,6 +268,50 @@ mod tests {
             picked,
             Some((97, VideoCodec::H264, Some("profile-level-id=42801F".into())))
         );
+    }
+
+    /// H265 排在 H264 前面时仍优先 H264: 本端只能发 H264,
+    /// 选 H265 会让视频退化成 recvonly.
+    #[test]
+    fn pick_video_prefers_h264_over_earlier_h265() {
+        let offer = offer(concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 192.168.1.50\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.168.1.50\r\n",
+            "t=0 0\r\n",
+            "m=video 30002 RTP/AVP 96 97\r\n",
+            "a=rtpmap:96 H265/90000\r\n",
+            "a=rtpmap:97 H264/90000\r\n",
+        ));
+        assert_eq!(
+            pick_video(&offer, h26x_pred),
+            Some((97, VideoCodec::H264, None))
+        );
+    }
+
+    /// H265-only: 接收支持, answer 正确写 H265 且标 recvonly (发送链只有 H264)
+    #[test]
+    fn build_answer_h265_only_is_recvonly() {
+        let offer = offer(concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 192.168.1.50\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.168.1.50\r\n",
+            "t=0 0\r\n",
+            "m=audio 30000 RTP/AVP 0\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "m=video 30002 RTP/AVP 96\r\n",
+            "a=rtpmap:96 H265/90000\r\n",
+        ));
+        let (_, video, answer) = build_answer(&offer, local(), 40000, 40005, g711_pred, h26x_pred);
+        assert_eq!(video, Some((96, VideoCodec::H265, None)));
+        assert!(
+            answer.contains("a=rtpmap:96 H265/90000"),
+            "answer:\n{answer}"
+        );
+        assert!(answer.contains("a=recvonly"), "answer:\n{answer}");
+        assert!(!answer.contains("m=video 0"), "answer:\n{answer}");
     }
 
     /// 回归钉死: 两路都选中时与旧 build_av_answer 逐字节一致 (互操作不变)

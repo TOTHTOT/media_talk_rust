@@ -63,6 +63,10 @@ pub(crate) fn plan_from_offer(offer: &OfferMedias, cfg_max_width: u32) -> MediaP
         })
     });
     let send_video = video.and_then(|(pt, codec, fmtp)| {
+        // 发送链只有 H264; H265 只收不发, answer 走 recvonly.
+        if codec != VideoCodec::H264 {
+            return None;
+        }
         offer.video.as_ref().map(|v| VideoDest {
             addr: SocketAddr::new(v.addr, v.port),
             payload_type: pt,
@@ -86,7 +90,10 @@ pub(crate) fn audio_pred(name: &str) -> Option<AudioCodec> {
     ipcam_gst::sendable_audio_codec(name)
 }
 
-/// 可收视频谓词: H264/H265
+/// 可收视频谓词: H264/H265.
+///
+/// 接收链两种都支持 (rtph265depay/h265parse/avdec_h265); 但发送链只有
+/// H264。`plan_from_offer` 只对 H264 生成发送目标, H265 走 recvonly。
 pub(crate) fn video_pred(name: &str) -> Option<VideoCodec> {
     match VideoCodec::from_name(name) {
         vc @ (VideoCodec::H264 | VideoCodec::H265) => Some(vc),
@@ -183,15 +190,35 @@ mod tests {
         assert_eq!(negotiate::pick_audio(&offer, audio_pred), None);
     }
 
-    /// 视频跳过 VP8 选 H264; 全不支持时整路拒收
+    /// 视频跳过 VP8/H265 选 H264; H265-only 仍选中但只收不发
     #[test]
-    fn pick_video_h264_only() {
+    fn pick_video_prefers_h264_and_keeps_h265_receive_only() {
         let offer = OfferMedias {
             audio: None,
             video: Some(offer_media(&[(96, "VP8"), (97, "H264")])),
         };
         let picked = negotiate::pick_video(&offer, video_pred);
         assert!(matches!(picked, Some((97, VideoCodec::H264, None))));
+
+        // H265 排在 H264 前面时仍优先选 H264: 本端只能发 H264,
+        // 选 H265 会退化成 recvonly.
+        let offer = OfferMedias {
+            audio: None,
+            video: Some(offer_media(&[(96, "H265"), (97, "H264")])),
+        };
+        let picked = negotiate::pick_video(&offer, video_pred);
+        assert!(matches!(picked, Some((97, VideoCodec::H264, None))));
+
+        // H265-only: 接收支持, 发送链没有 H265, plan 不应生成发送目标.
+        let offer = OfferMedias {
+            audio: None,
+            video: Some(offer_media(&[(96, "H265")])),
+        };
+        let picked = negotiate::pick_video(&offer, video_pred);
+        assert!(matches!(picked, Some((96, VideoCodec::H265, None))));
+        let plan = plan_from_offer(&offer, 640);
+        assert_eq!(plan.recv, (None, Some(VideoCodec::H265)));
+        assert_eq!(plan.send_video, None);
 
         let offer = OfferMedias {
             audio: None,
