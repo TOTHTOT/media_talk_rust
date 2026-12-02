@@ -145,7 +145,7 @@ where
         return Ok(default);
     }
     raw.parse::<T>()
-        .map_err(|e| anyhow::anyhow!("{key} 值 {raw:?} 无效: {e}"))
+        .map_err(|e| anyhow::anyhow!("{key} value {raw:?} is invalid: {e}"))
 }
 
 /// 合成最终 SIP 配置: CLI 覆盖 > kv > 内置默认; kv 缺失时播种内置默认.
@@ -248,6 +248,17 @@ pub fn resolve_identity_for_apply(
     store: &Store,
     over: &GuiSipOverrides,
 ) -> anyhow::Result<SipIdentity> {
+    Ok(SipIdentity {
+        server: apply_server(store, over)?,
+        username: apply_username(store, over)?,
+        password: apply_password(store, over),
+        expires: apply_expires(store, over)?,
+        local_ip: apply_local_ip(store, over)?,
+    })
+}
+
+/// server: CLI 覆盖或严格解析 kv; 端口 0 视为非法.
+fn apply_server(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<SocketAddr> {
     let server = match over.server {
         Some(server) => server,
         None => {
@@ -256,9 +267,13 @@ pub fn resolve_identity_for_apply(
         }
     };
     if server.port() == 0 {
-        bail!("{KV_SIP_SERVER} 端口不能为 0");
+        bail!("{KV_SIP_SERVER} port must not be 0");
     }
+    Ok(server)
+}
 
+/// 账号: CLI 覆盖或 kv; 空账号视为非法.
+fn apply_username(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<String> {
     let username = match &over.username {
         Some(username) => username.trim().to_string(),
         None => kv_or_seed(store, KV_SIP_USERNAME, DEFAULT_USERNAME)
@@ -266,15 +281,20 @@ pub fn resolve_identity_for_apply(
             .to_string(),
     };
     if username.is_empty() {
-        bail!("{KV_SIP_USERNAME} 不能为空");
+        bail!("{KV_SIP_USERNAME} must not be empty");
     }
+    Ok(username)
+}
 
-    // 密码允许为空 (部分测试/内网服务器不校验); 不做 trim, 避免改变用户输入.
-    let password = over
-        .password
+/// 密码: CLI 覆盖或 kv. 允许为空 (部分内网服务器不校验); 不 trim.
+fn apply_password(store: &Store, over: &GuiSipOverrides) -> String {
+    over.password
         .clone()
-        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_PASSWORD, DEFAULT_PASSWORD));
+        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_PASSWORD, DEFAULT_PASSWORD))
+}
 
+/// 有效期: CLI 覆盖或严格解析 kv; 0 视为非法.
+fn apply_expires(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<u32> {
     let expires = match over.expires {
         Some(expires) => expires,
         None => {
@@ -283,34 +303,29 @@ pub fn resolve_identity_for_apply(
         }
     };
     if expires == 0 {
-        bail!("{KV_SIP_EXPIRES} 必须大于 0");
+        bail!("{KV_SIP_EXPIRES} must be greater than 0");
     }
+    Ok(expires)
+}
 
-    let local_ip = match over.local_ip {
-        Some(IpAddr::V4(v4)) => Some(v4),
+/// 本机 IP: 空 = 自动选网卡; 非空必须是 IPv4.
+fn apply_local_ip(store: &Store, over: &GuiSipOverrides) -> anyhow::Result<Option<Ipv4Addr>> {
+    match over.local_ip {
+        Some(IpAddr::V4(v4)) => Ok(Some(v4)),
         Some(IpAddr::V6(_)) => bail!("only support IPv4 for now!"),
         None => {
             let raw = kv_or_seed(store, KV_SIP_LOCAL_IP, "");
             let raw = raw.trim();
             if raw.is_empty() {
-                None
-            } else {
-                match raw.parse::<IpAddr>() {
-                    Ok(IpAddr::V4(v4)) => Some(v4),
-                    Ok(IpAddr::V6(_)) => bail!("{KV_SIP_LOCAL_IP} 仅支持 IPv4"),
-                    Err(e) => bail!("{KV_SIP_LOCAL_IP} 值 {raw:?} 无效: {e}"),
-                }
+                return Ok(None);
+            }
+            match raw.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => Ok(Some(v4)),
+                Ok(IpAddr::V6(_)) => bail!("{KV_SIP_LOCAL_IP} supports IPv4 only"),
+                Err(e) => bail!("{KV_SIP_LOCAL_IP} value {raw:?} is invalid: {e}"),
             }
         }
-    };
-
-    Ok(SipIdentity {
-        server,
-        username,
-        password,
-        expires,
-        local_ip,
-    })
+    }
 }
 
 /// 严格解析非空字符串; 空串直接报错 (应用路径不接受静默默认).
@@ -321,10 +336,10 @@ where
 {
     let raw = raw.trim();
     if raw.is_empty() {
-        bail!("{key} 不能为空");
+        bail!("{key} must not be empty");
     }
     raw.parse::<T>()
-        .map_err(|e| anyhow::anyhow!("{key} 值 {raw:?} 无效: {e}"))
+        .map_err(|e| anyhow::anyhow!("{key} value {raw:?} is invalid: {e}"))
 }
 
 /// 取 CLI 覆盖或 kv 字符串; kv 缺失时播种默认.
