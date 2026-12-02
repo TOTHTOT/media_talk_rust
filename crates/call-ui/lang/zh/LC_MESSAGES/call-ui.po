@@ -390,3 +390,9 @@ msgstr ""
 msgid "高级"
 msgstr ""
 
+msgid "应用并重连"
+msgstr ""
+
+msgid "修改服务器/账号后点击"
+msgstr ""
+

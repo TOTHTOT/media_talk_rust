@@ -396,3 +396,9 @@ msgstr "Audio Source"
 msgid "高级"
 msgstr "Advanced"
 
+msgid "应用并重连"
+msgstr "Apply & Reconnect"
+
+msgid "修改服务器/账号后点击"
+msgstr "Tap after changing server/account"
+

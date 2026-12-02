@@ -88,6 +88,8 @@ export component SettingsPage inherits Rectangle {
     callback set-sip-rtp-audio(string);
     callback set-sip-rtp-video(string);
     callback set-sip-ice(bool);
+    // 应用注册身份并重建 SipClient (不逐字符触发)
+    callback apply-sip-identity();
     callback add-camera(string, string, string, string);
     callback delete-camera(int);
     callback search-cameras();
@@ -222,6 +224,7 @@ export component SettingsPage inherits Rectangle {
                         set-rtp-audio(v) => { root.set-sip-rtp-audio(v); }
                         set-rtp-video(v) => { root.set-sip-rtp-video(v); }
                         set-ice(v) => { root.set-sip-ice(v); }
+                        apply-identity => { root.apply-sip-identity(); }
 
                         kb-field-focused(f) => {
                             if f {

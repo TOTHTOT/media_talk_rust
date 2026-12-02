@@ -209,6 +209,10 @@ pub fn handle_cmd(
                 },
             ));
         }
+        // ReloadIdentity 由 worker 的 session 循环处理; 到这里的只能是误发.
+        WorkerCmd::ReloadIdentity => {
+            warn!("reload identity command reached call dispatcher, ignored");
+        }
         // Hangup/Accept/Reject: 从 slot 取出 call_ctl_tx, 转发命令给通话任务
         WorkerCmd::Hangup | WorkerCmd::Accept | WorkerCmd::Reject => {
             let ctl = call_ctl_tx.lock().clone();

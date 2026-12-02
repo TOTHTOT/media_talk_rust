@@ -19,6 +19,8 @@ pub enum WorkerCmd {
     Hangup,
     Accept,
     Reject,
+    /// 应用并重连: worker 现读 kv + CLI 覆盖, 空闲时重建 SIP client.
+    ReloadIdentity,
 }
 
 /// UI → SIP worker 命令通道工厂.
@@ -32,6 +34,21 @@ pub enum WorkerCmd {
 /// ```
 pub fn cmd_channel() -> (UnboundedSender<WorkerCmd>, UnboundedReceiver<WorkerCmd>) {
     unbounded_channel()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkerCmd;
+
+    /// ReloadIdentity 是 unit variant, 必须保持 Clone/PartialEq/Eq,
+    /// 否则会破坏 call_ctl_tx / 状态机里已有的命令比较.
+    #[test]
+    fn reload_identity_preserves_cmd_traits() {
+        let cmd = WorkerCmd::ReloadIdentity;
+        let cloned = cmd.clone();
+        assert_eq!(cmd, cloned);
+        assert_ne!(cmd, WorkerCmd::Hangup);
+    }
 }
 
 /// AppState 的共享句柄. brief 原型是 Rc<RefCell<AppState>>, 但 UiHandle

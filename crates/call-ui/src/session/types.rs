@@ -256,9 +256,13 @@ impl CallGuard {
     /// 调用方应先发终态 UI 事件再 `clear()`, 避免新通话在两步之间占槽后被
     /// 旧的 `Terminated`/`Failed` 事件覆盖.
     pub fn clear(&mut self) {
-        *self.slot.lock() = None;
+        let had_slot = self.slot.lock().take().is_some();
+        let had_route = self.route.is_some();
         self.clear_route();
         self.armed = false;
+        // 身份重载的空闲检查依赖这两项; 日志用于确认“UI 已回 Idle,
+        // 但 slot/routes 尚未清空”的挂断回收窗口是否真的被触发.
+        info!(had_slot, had_route, "call resources cleared");
     }
 
     fn clear_route(&mut self) {
@@ -271,6 +275,9 @@ impl CallGuard {
 impl Drop for CallGuard {
     fn drop(&mut self) {
         if self.armed {
+            let had_slot = self.slot.lock().is_some();
+            let had_route = self.route.is_some();
+            warn!(had_slot, had_route, "call guard dropped without clear");
             // 先发终态事件再释放槽位: 新通话必须等事件入队后才能占槽,
             // 避免旧 Failed 迟到把新通话打回 Idle.
             if let Some(ui) = &self.ui {

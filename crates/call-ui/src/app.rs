@@ -44,6 +44,11 @@ pub struct CallRecord {
 pub enum UiEvent {
     Registered,
     RegisterFailed(String),
+    /// 身份重载开始: 状态栏 SIP 图标转红, 账号切到新 username@server.
+    /// 不产生通知, 由注册成功/失败事件收尾.
+    Reloading {
+        account: String,
+    },
     Incoming {
         caller: String,
     },
@@ -164,6 +169,9 @@ pub struct AppState {
     pub peer: String,
     /// SIP 注册状态 (状态栏绿灯/主页"通话服务"行)
     pub registered: bool,
+    /// 状态栏账号显示: username@server. 启动时由 lib.rs 初始化,
+    /// 身份重载时由 UiEvent::Reloading 更新.
+    pub account: String,
     /// 今日访客数 (来电次数, 进程内计数, 不持久化)
     pub today_visitors: u32,
     /// 最近通话记录, 新的在前, 上限 20 条 (主页只显示前 2)
@@ -262,6 +270,11 @@ impl AppState {
             UiEvent::RegisterFailed(reason) => {
                 self.registered = false;
                 Some(Notice::error(NoticeKind::RegisterFailed).with_detail(reason))
+            }
+            UiEvent::Reloading { account } => {
+                self.registered = false;
+                self.account = account;
+                None
             }
             UiEvent::Incoming { caller } => {
                 self.today_visitors += 1;
@@ -511,6 +524,23 @@ mod tests {
             notice,
             Some(Notice::error(NoticeKind::RegisterFailed).with_detail("403"))
         );
+    }
+
+    #[test]
+    fn reloading_marks_unregistered_and_updates_account() {
+        let mut app = AppState {
+            account: "9999@192.168.11.17".into(),
+            ..Default::default()
+        };
+        app.on_event(UiEvent::Registered);
+        assert!(app.registered);
+
+        let notice = app.on_event(UiEvent::Reloading {
+            account: "1001@192.168.11.18".into(),
+        });
+        assert_eq!(notice, None, "重连开始不弹错误");
+        assert!(!app.registered, "重连期间状态栏应为红灯");
+        assert_eq!(app.account, "1001@192.168.11.18");
     }
 
     #[test]

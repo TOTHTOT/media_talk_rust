@@ -1,6 +1,6 @@
 //! SIP 通话设置卡: 启动时把 "CLI 覆盖 > kv > 内置默认" 合成 GuiSipConfig,
 //! 并装配设置页 SIP 卡片的写 kv 回调. 非核心通话参数下一通生效; 注册身份
-//! (server/账号/密码/expires/local_ip) 仍需重启后生效.
+//! (server/账号/密码/expires/local_ip) 写 kv 后点“应用并重连”生效.
 //!
 //! kv 缺失时用内置默认播种, 设置页总要有值可显示; 播种值是内置默认而非
 //! CLI 覆盖 — 覆盖只影响本次启动, 不落库.
@@ -10,10 +10,12 @@ use std::rc::Rc;
 
 use anyhow::bail;
 use slint::ComponentHandle as _;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
 use crate::MainWindow;
 use crate::app::{NoticeKind, NoticeLevel};
+use crate::bridge::WorkerCmd;
 use crate::session::{
     CallConfig, DEFAULT_AUDIO_RTP_PORT, DEFAULT_VIDEO_RTP_PORT, GuiSipConfig, GuiSipOverrides,
     RtpPorts, SipIceConfig, SipIdentity,
@@ -235,6 +237,96 @@ pub fn resolve_identity(store: &Store, over: &GuiSipOverrides) -> anyhow::Result
     })
 }
 
+/// “应用并重连”专用: 严格解析注册身份, 坏值直接报错, 不静默回退默认.
+///
+/// 与 [`resolve_identity`] 的区别:
+/// - server/expires 显式清空或非法 → Err, 不回退内置默认;
+/// - server 端口 0、空账号、`expires = 0` → Err;
+/// - local_ip 非空必须是 IPv4, 非法不再静默忽略;
+/// - CLI 覆盖仍然优先, 被覆盖的 kv 值不参与解析.
+pub fn resolve_identity_for_apply(
+    store: &Store,
+    over: &GuiSipOverrides,
+) -> anyhow::Result<SipIdentity> {
+    let server = match over.server {
+        Some(server) => server,
+        None => {
+            let raw = kv_or_seed(store, KV_SIP_SERVER, &DEFAULT_SERVER.to_string());
+            parse_apply::<SocketAddr>(KV_SIP_SERVER, &raw)?
+        }
+    };
+    if server.port() == 0 {
+        bail!("{KV_SIP_SERVER} 端口不能为 0");
+    }
+
+    let username = match &over.username {
+        Some(username) => username.trim().to_string(),
+        None => kv_or_seed(store, KV_SIP_USERNAME, DEFAULT_USERNAME)
+            .trim()
+            .to_string(),
+    };
+    if username.is_empty() {
+        bail!("{KV_SIP_USERNAME} 不能为空");
+    }
+
+    // 密码允许为空 (部分测试/内网服务器不校验); 不做 trim, 避免改变用户输入.
+    let password = over
+        .password
+        .clone()
+        .unwrap_or_else(|| kv_or_seed(store, KV_SIP_PASSWORD, DEFAULT_PASSWORD));
+
+    let expires = match over.expires {
+        Some(expires) => expires,
+        None => {
+            let raw = kv_or_seed(store, KV_SIP_EXPIRES, &DEFAULT_EXPIRES.to_string());
+            parse_apply::<u32>(KV_SIP_EXPIRES, &raw)?
+        }
+    };
+    if expires == 0 {
+        bail!("{KV_SIP_EXPIRES} 必须大于 0");
+    }
+
+    let local_ip = match over.local_ip {
+        Some(IpAddr::V4(v4)) => Some(v4),
+        Some(IpAddr::V6(_)) => bail!("only support IPv4 for now!"),
+        None => {
+            let raw = kv_or_seed(store, KV_SIP_LOCAL_IP, "");
+            let raw = raw.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                match raw.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(v4)) => Some(v4),
+                    Ok(IpAddr::V6(_)) => bail!("{KV_SIP_LOCAL_IP} 仅支持 IPv4"),
+                    Err(e) => bail!("{KV_SIP_LOCAL_IP} 值 {raw:?} 无效: {e}"),
+                }
+            }
+        }
+    };
+
+    Ok(SipIdentity {
+        server,
+        username,
+        password,
+        expires,
+        local_ip,
+    })
+}
+
+/// 严格解析非空字符串; 空串直接报错 (应用路径不接受静默默认).
+fn parse_apply<T>(key: &str, raw: &str) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("{key} 不能为空");
+    }
+    raw.parse::<T>()
+        .map_err(|e| anyhow::anyhow!("{key} 值 {raw:?} 无效: {e}"))
+}
+
 /// 取 CLI 覆盖或 kv 字符串; kv 缺失时播种默认.
 fn over_or_kv(over: Option<&str>, store: &Store, key: &str, default: &str) -> String {
     over.map(str::to_owned)
@@ -356,13 +448,17 @@ pub(crate) fn ui_strings(cfg: &GuiSipConfig) -> SipUiStrings {
 
 /// 装配 SIP 设置页回调: 文本项 trim 后写 kv, ICE 开关写 "1"/"0";
 /// 数字项在 Rust 侧解析, 非法输入不写 kv. 非核心通话配置下一通生效,
-/// 注册身份配置提示重启后生效.
+/// 注册身份字段保存后提示点“应用并重连”.
 ///
 /// # Arguments
 ///
 /// * `ui`: 主窗口
 /// * `store`: kv 持久化
-pub(crate) fn wire_sip_settings(ui: &MainWindow, store: &Rc<Store>) {
+pub(crate) fn wire_sip_settings(
+    ui: &MainWindow,
+    store: &Rc<Store>,
+    cmd_tx: &UnboundedSender<WorkerCmd>,
+) {
     wire_sip_server(ui, store);
     wire_sip_username(ui, store);
     wire_sip_password(ui, store);
@@ -375,6 +471,18 @@ pub(crate) fn wire_sip_settings(ui: &MainWindow, store: &Rc<Store>) {
     wire_sip_ice(ui, store);
     wire_sip_rtp_audio(ui, store);
     wire_sip_rtp_video(ui, store);
+    wire_apply_identity(ui, cmd_tx);
+}
+
+/// “应用并重连”: 只发命令, 身份由 worker 现读 kv + CLI 覆盖.
+/// 逐字符编辑仍然只写 kv, 不触发重建.
+fn wire_apply_identity(ui: &MainWindow, cmd_tx: &UnboundedSender<WorkerCmd>) {
+    let cmd_tx = cmd_tx.clone();
+    ui.on_apply_sip_identity(move || {
+        if let Err(e) = cmd_tx.send(WorkerCmd::ReloadIdentity) {
+            error!(error = %e, "send reload identity failed");
+        }
+    });
 }
 
 fn save_text(store: &Store, key: &str, value: &str, label: &str) -> bool {
@@ -415,12 +523,12 @@ fn notify_saved_next(weak: &slint::Weak<MainWindow>) {
     }
 }
 
-fn notify_saved_restart(weak: &slint::Weak<MainWindow>) {
+fn notify_saved_apply(weak: &slint::Weak<MainWindow>) {
     if let Some(ui) = weak.upgrade() {
         ui.invoke_notify(
             NoticeLevel::Info as i32,
             NoticeKind::Raw as i32,
-            "已保存, 重启后生效".into(),
+            "已保存, 点“应用并重连”生效".into(),
         );
     }
 }
@@ -434,7 +542,7 @@ fn wire_sip_server(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_server(move |v| {
         if save_text(&store, KV_SIP_SERVER, v.as_str(), "server") {
-            notify_saved_restart(&weak);
+            notify_saved_apply(&weak);
         }
     });
 }
@@ -443,7 +551,7 @@ fn wire_sip_username(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_username(move |v| {
         if save_text(&store, KV_SIP_USERNAME, v.as_str(), "username") {
-            notify_saved_restart(&weak);
+            notify_saved_apply(&weak);
         }
     });
 }
@@ -452,7 +560,7 @@ fn wire_sip_password(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_password(move |v| {
         if save_text(&store, KV_SIP_PASSWORD, v.as_str(), "password") {
-            notify_saved_restart(&weak);
+            notify_saved_apply(&weak);
         }
     });
 }
@@ -461,7 +569,7 @@ fn wire_sip_expires(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_expires(move |v| {
         if save_parsed::<u32>(&store, KV_SIP_EXPIRES, v.as_str(), "expires") {
-            notify_saved_restart(&weak);
+            notify_saved_apply(&weak);
         }
     });
 }
@@ -479,7 +587,7 @@ fn wire_sip_local_ip(ui: &MainWindow, store: &Rc<Store>) {
     let (store, weak) = (store.clone(), ui.as_weak());
     ui.on_set_sip_local_ip(move |v| {
         if save_text(&store, KV_SIP_LOCAL_IP, v.as_str(), "local ip") {
-            notify_saved_restart(&weak);
+            notify_saved_apply(&weak);
         }
     });
 }
@@ -559,8 +667,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        KV_SIP_ICE, KV_SIP_MAX_WIDTH, KV_SIP_PASSWORD, KV_SIP_RTP_AUDIO, KV_SIP_SERVER,
-        KV_SIP_VIDEO_SRC, parse_kv, redact_kv, resolve_call,
+        KV_SIP_EXPIRES, KV_SIP_ICE, KV_SIP_LOCAL_IP, KV_SIP_MAX_WIDTH, KV_SIP_PASSWORD,
+        KV_SIP_RTP_AUDIO, KV_SIP_SERVER, KV_SIP_USERNAME, KV_SIP_VIDEO_SRC, parse_kv, redact_kv,
+        resolve_call, resolve_identity_for_apply,
     };
     use crate::session::GuiSipOverrides;
     use crate::store::Store;
@@ -640,6 +749,88 @@ mod tests {
     fn parse_kv_trims_and_falls_back_on_invalid() {
         assert_eq!(parse_kv("sip_expires", " 120 ", 60u32), 120);
         assert_eq!(parse_kv("sip_expires", "abc", 60u32), 60);
+    }
+
+    #[test]
+    fn apply_identity_uses_seeded_defaults() {
+        let store = test_store();
+        let id = resolve_identity_for_apply(&store, &GuiSipOverrides::default()).unwrap();
+        assert_eq!(id.server.to_string(), "192.168.11.17:5062");
+        assert_eq!(id.username, "9999");
+        assert_eq!(id.expires, 60);
+        assert_eq!(id.local_ip, None);
+    }
+
+    #[test]
+    fn apply_identity_rejects_invalid_server() {
+        let store = test_store();
+        store.kv_set(KV_SIP_SERVER, "not-a-server").unwrap();
+        assert!(resolve_identity_for_apply(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn apply_identity_rejects_zero_port() {
+        let store = test_store();
+        store.kv_set(KV_SIP_SERVER, "192.168.11.17:0").unwrap();
+        assert!(resolve_identity_for_apply(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn apply_identity_rejects_empty_username() {
+        let store = test_store();
+        store.kv_set(KV_SIP_USERNAME, "  ").unwrap();
+        assert!(resolve_identity_for_apply(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn apply_identity_rejects_zero_expires() {
+        let store = test_store();
+        store.kv_set(KV_SIP_EXPIRES, "0").unwrap();
+        assert!(resolve_identity_for_apply(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn apply_identity_rejects_invalid_local_ip() {
+        let store = test_store();
+        store.kv_set(KV_SIP_LOCAL_IP, "not-an-ip").unwrap();
+        assert!(resolve_identity_for_apply(&store, &GuiSipOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn apply_identity_allows_empty_local_ip() {
+        let store = test_store();
+        store.kv_set(KV_SIP_LOCAL_IP, "").unwrap();
+        let id = resolve_identity_for_apply(&store, &GuiSipOverrides::default()).unwrap();
+        assert_eq!(id.local_ip, None);
+    }
+
+    /// CLI 覆盖优先: 被覆盖的坏 kv 不参与解析, 也不能让应用失败.
+    #[test]
+    fn apply_identity_cli_overrides_win_over_invalid_kv() {
+        let store = test_store();
+        store.kv_set(KV_SIP_SERVER, "not-a-server").unwrap();
+        store.kv_set(KV_SIP_USERNAME, "").unwrap();
+        store.kv_set(KV_SIP_EXPIRES, "0").unwrap();
+        let over = GuiSipOverrides {
+            server: Some("192.168.1.10:5060".parse().unwrap()),
+            username: Some("1001".into()),
+            expires: Some(120),
+            ..Default::default()
+        };
+        let id = resolve_identity_for_apply(&store, &over).unwrap();
+        assert_eq!(id.server.to_string(), "192.168.1.10:5060");
+        assert_eq!(id.username, "1001");
+        assert_eq!(id.expires, 120);
+    }
+
+    #[test]
+    fn apply_identity_rejects_cli_zero_expires() {
+        let store = test_store();
+        let over = GuiSipOverrides {
+            expires: Some(0),
+            ..Default::default()
+        };
+        assert!(resolve_identity_for_apply(&store, &over).is_err());
     }
 
     #[test]

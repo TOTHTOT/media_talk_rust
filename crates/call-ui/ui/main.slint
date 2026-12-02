@@ -133,6 +133,8 @@ export component MainWindow inherits Window {
     callback set-sip-rtp-audio(string);
     callback set-sip-rtp-video(string);
     callback set-sip-ice(bool);
+    // 应用注册身份并重建 SipClient (不逐字符触发)
+    callback apply-sip-identity();
     // 通讯录 CRUD (SQLite 持久化在 Rust store.rs)
     callback add-contact(string, string);
     callback update-contact(int, string, string);
@@ -441,6 +443,7 @@ export component MainWindow inherits Window {
                 set-sip-rtp-audio(v) => { root.set-sip-rtp-audio(v); }
                 set-sip-rtp-video(v) => { root.set-sip-rtp-video(v); }
                 set-sip-ice(v) => { root.set-sip-ice(v); }
+                apply-sip-identity => { root.apply-sip-identity(); }
                 back => { root.page = 0; }
                 set-language(lang) => { root.set-language(lang); }
                 set-city(city) => { root.set-city(city); }

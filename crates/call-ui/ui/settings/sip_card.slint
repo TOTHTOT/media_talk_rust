@@ -1,6 +1,6 @@
 // 设置页 SIP 通话卡: 服务器/账号/媒体源/限宽设置 + ICE 开关 + 高级 RTP 端口.
-// 全部写 kv (下次呼叫生效), 照 ice_card 的 set-* 模式; 初值由 Rust 启动时
-// 从 resolve 合成结果刷入.
+// 全部写 kv; 媒体源/端口等下一通生效, 注册身份点“应用并重连”后生效.
+// 初值由 Rust 启动时从 resolve 合成结果刷入.
 import {
     KitCard,
     KitCardBody,
@@ -11,6 +11,8 @@ import {
     LayoutSpace,
     TypographyRole,
 } from "@kit";
+import { LucideIcons } from "@kit-icons/all.slint";
+import { IconTextButton } from "../components/icon_text_button.slint";
 import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
 
 export component SipSettingsCard inherits KitCard {
@@ -27,6 +29,8 @@ export component SipSettingsCard inherits KitCard {
     callback set-rtp-audio(string);
     callback set-rtp-video(string);
     callback set-ice(bool);
+    // 应用注册身份并重建 SipClient; 不逐字符触发
+    callback apply-identity();
     // 输入框 in-out: 初始值由 Rust 启动时从 resolve 合成结果刷入
     in-out property <string> server: "";
     in-out property <string> username: "";
@@ -150,6 +154,24 @@ export component SipSettingsCard inherits KitCard {
             focus-changed(focused) => {
                 if focused { root.focus-offset-y = f6.absolute-position.y - root.absolute-position.y; }
                 root.kb-field-focused(focused);
+            }
+        }
+
+        // 注册身份应用: 只重建 SIP client; 媒体源/端口仍按“下一通生效”
+        HorizontalLayout {
+            spacing: root.theme.spacing.unit * 2;
+            alignment: start;
+            IconTextButton {
+                icon: LucideIcons.refresh-cw();
+                text: @tr("应用并重连");
+                activated => { root.apply-identity(); }
+            }
+            Text {
+                text: @tr("修改服务器/账号后点击");
+                color: root.theme.text-secondary;
+                font-family: root.theme.typography.family;
+                font-size: KitMetrics.font-size(root.theme, TypographyRole.caption);
+                vertical-alignment: center;
             }
         }
 

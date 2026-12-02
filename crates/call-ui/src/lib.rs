@@ -68,7 +68,9 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     // SIP 设置合成: CLI 覆盖 > kv > 内置默认 (kv 缺失播种默认), 状态栏账号
     // 信息取自合成结果; 通话配置由 worker 每通现读.
     let cfg = sip_settings::resolve(&store, &over)?;
-    ui.set_account(format!("{}@{}", cfg.username, cfg.server.ip()).into());
+    let account = format!("{}@{}", cfg.username, cfg.server.ip());
+    app.lock().account = account.clone();
+    ui.set_account(account.into());
     let identity = cfg.identity();
 
     let handle = bridge::UiHandle::new(ui.as_weak(), app.clone());
@@ -99,7 +101,7 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     wiring::wire_callbacks(&ui, &app, &cmd_tx, &monitor);
     wiring::wire_weather_settings(&ui, &store, handle.clone());
     ice::wire_ice(&ui, &store, &ice_ctl);
-    sip_settings::wire_sip_settings(&ui, &store);
+    sip_settings::wire_sip_settings(&ui, &store, &cmd_tx);
     wiring::wire_keyboard(&ui, &kb);
     // 熄屏 + 亮度: RK3566 走背光/DPMS, 其他平台只由状态栏按钮弹 toast
     let screen = std::rc::Rc::new(std::cell::RefCell::new(screen::ScreenController::new()));

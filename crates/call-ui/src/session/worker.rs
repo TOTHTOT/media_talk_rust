@@ -1,6 +1,8 @@
-//! SIP worker 生命周期与主循环: spawn/setup/run/shutdown — 独立线程跑自己的
-//! tokio runtime, 主循环 select 注册状态/入向事务/dialog 状态/UI 命令,
-//! 退出时给进行中通话补 BYE 再停 client. 来电与命令的入口分发在 dispatch.rs.
+//! SIP worker 生命周期与主循环: spawn/worker_main/build_session/run_session —
+//! 独立线程跑自己的 tokio runtime, 外层 supervisor 持有稳定的命令通道与通话
+//! 槽位, 每个 session 持有一个 SipClient 及其注册/来电/dialog 状态循环.
+//! 身份重载时 run_session 停掉旧 client 并返回新身份, 外层重建下一轮 session;
+//! 来电与命令的入口分发在 dispatch.rs.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -10,24 +12,46 @@ use anyhow::Result;
 use ipcam_gst::VideoFrameSink;
 use ipcam_sip::{CallRoutes, SipClient, SipClientConfig, forward_update, run_dialog_state_loop};
 use rsipstack::dialog::authenticate::Credential;
-use rsipstack::dialog::dialog::DialogStateReceiver;
+use rsipstack::dialog::dialog::{DialogStateReceiver, DialogStateSender};
 use rsipstack::sip as rsip;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::app::UiEvent;
+use crate::app::{Notice, NoticeKind, UiEvent};
 use crate::bridge::{UiHandle, WorkerCmd};
 
 use super::dispatch::{handle_cmd, make_incoming_handler};
 use super::types::{CallCtlTx, GuiSipOverrides, SipIdentity};
+
+/// 一个 SIP session 的构造产物: client 与注册/来电循环所需的伴生状态.
+/// endpoint 在 run_session 开始时才 spawn, 保证 reload 预构造阶段不收包/注册.
+struct SessionParts {
+    identity: SipIdentity,
+    client: SipClient,
+    credential: Credential,
+    state_sender: DialogStateSender,
+    state_receiver: DialogStateReceiver,
+    local: Ipv4Addr,
+}
+
+/// run_session 的退出原因: 外层据此决定退出、重建还是等待下一次应用.
+enum SessionExit {
+    /// UI 命令通道关闭 / 窗口退出.
+    Shutdown,
+    /// 空闲时应用了新身份; 旧 session 已停止, 外层用该身份重建.
+    Reload(SipIdentity),
+    /// 建 client 或注册失败; 旧 client 已停止, 等待下一次应用.
+    Idle,
+}
 
 /// 启动 SIP worker 线程: 独立线程跑自己的 tokio runtime, 注册常驻,
 /// UI 命令逐条处理, 事件经 UiHandle 回投主线程.
 ///
 /// # Arguments
 ///
-/// * `identity`: 注册身份 (server/账号/密码/expires/local_ip), 只在启动时使用
+/// * `identity`: 初始注册身份 (server/账号/密码/expires/local_ip);
+///   应用并重连时 worker 会重新读 kv + CLI 覆盖
 /// * `overrides`: CLI 覆盖项, 每通电话读取 kv 时保持覆盖优先级
 /// * `cmd_rx`: UI 命令接收端 (bridge::cmd_channel 的另一半); 通道关闭
 ///   (UI 窗口已关) 即触发 worker 收尾退出
@@ -57,9 +81,7 @@ pub fn spawn(
                 return;
             }
         };
-        if let Err(e) = rt.block_on(run(identity, overrides, cmd_rx, ui, tap)) {
-            warn!(error = %e, "SIP worker error, exiting");
-        }
+        rt.block_on(worker_main(identity, overrides, cmd_rx, ui, tap));
     };
     let handle = std::thread::Builder::new()
         .name("sip-worker".into())
@@ -68,31 +90,15 @@ pub fn spawn(
     Ok(handle)
 }
 
-/// 启动准备: 选网卡 + 构造 SipClient + spawn endpoint + 建 dialog 状态通道;
-/// client 构造失败 post RegisterFailed 后返回 Err
+/// 构造一轮 session: 选网卡 + SipClient + dialog 状态通道.
+/// 不 spawn endpoint、不 REGISTER; 这些由 run_session 在旧 session 停止后启动.
 ///
 /// # Arguments
 ///
 /// * `identity`: SIP 注册身份 (构造 client 用)
-/// * `ui`: 事件回投句柄 (client 构造失败上报)
 ///
-/// returns: Result<(SipClient, Digest 鉴权凭据, dialog 状态发送端, 状态接收端, 本机 IPv4)>
-///
-/// # Examples
-///
-/// ```
-///
-/// ```
-async fn setup(
-    identity: &SipIdentity,
-    ui: &UiHandle,
-) -> Result<(
-    SipClient,
-    Credential,
-    rsipstack::dialog::dialog::DialogStateSender,
-    DialogStateReceiver,
-    Ipv4Addr,
-)> {
+/// returns: Result<SessionParts> — 网卡选择 / socket 绑定失败时返回 Err
+async fn build_session(identity: SipIdentity) -> Result<SessionParts> {
     let local = match identity.local_ip {
         Some(ip) => ip,
         None => ipcam_sip::local_ipv4()?,
@@ -107,49 +113,139 @@ async fn setup(
         Some(identity.expires),
     );
     let credential = config.to_credential();
-    let client = match SipClient::new(config, CancellationToken::new()).await {
-        Ok(c) => c,
-        Err(e) => {
-            ui.post(UiEvent::RegisterFailed(e.to_string()));
-            return Err(e);
-        }
-    };
-    let _endpoint = client.spawn_endpoint();
-
+    let client = SipClient::new(config, CancellationToken::new()).await?;
     let (state_sender, state_receiver) = client.dialog_layer.new_dialog_state_channel();
-    Ok((client, credential, state_sender, state_receiver, local))
+    info!(
+        server = %identity.server,
+        username = %identity.username,
+        "SIP session built"
+    );
+    Ok(SessionParts {
+        identity,
+        client,
+        credential,
+        state_sender,
+        state_receiver,
+        local,
+    })
 }
 
-/// worker 主循环: 注册/入向分发/dialog 状态循环常驻, UI 命令逐条处理.
+/// 现读 kv + CLI 覆盖, 严格解析注册身份. 失败时返回带用户可读原因的 Err.
+fn resolve_apply_identity(overrides: &GuiSipOverrides) -> Result<SipIdentity> {
+    let store = crate::store::Store::open()?;
+    crate::sip_settings::resolve_identity_for_apply(&store, overrides)
+}
+
+/// 应用失败提示: 语法错误/读库失败不改变当前注册状态.
+fn post_apply_error(ui: &UiHandle, err: &anyhow::Error) {
+    warn!(error = %err, "reload identity rejected: invalid config");
+    ui.post(UiEvent::Notify(
+        Notice::error(NoticeKind::Raw).with_detail(format!("身份配置无效: {err}")),
+    ));
+}
+
+/// 外层 supervisor: 有身份时 build + run, 无身份时等下一次应用.
+/// cmd_rx / call_ctl_tx / routes 在整个进程生命周期内保持同一份.
+async fn worker_main(
+    initial: SipIdentity,
+    overrides: GuiSipOverrides,
+    mut cmd_rx: UnboundedReceiver<WorkerCmd>,
+    ui: UiHandle,
+    tap: VideoFrameSink,
+) {
+    let routes: CallRoutes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let call_ctl_tx: CallCtlTx = Arc::new(parking_lot::Mutex::new(None));
+    let mut next = Some(initial);
+
+    loop {
+        let Some(identity) = next.take() else {
+            // 无 session: 只接受“应用并重连”, 其余命令忽略/提示.
+            match cmd_rx.recv().await {
+                Some(WorkerCmd::ReloadIdentity) => {
+                    info!("reload identity requested without active session");
+                    match resolve_apply_identity(&overrides) {
+                        Ok(identity) => next = Some(identity),
+                        Err(e) => post_apply_error(&ui, &e),
+                    }
+                }
+                Some(WorkerCmd::Dial(_)) => {
+                    ui.post(UiEvent::Notify(
+                        Notice::warn(NoticeKind::Raw)
+                            .with_detail("SIP 未就绪，请先在设置页应用身份"),
+                    ));
+                }
+                Some(cmd) => {
+                    info!(?cmd, "stale call command ignored: no SIP session");
+                }
+                None => break,
+            }
+            continue;
+        };
+
+        let parts = match build_session(identity).await {
+            Ok(parts) => parts,
+            Err(e) => {
+                warn!(error = %e, "build SIP session failed");
+                ui.post(UiEvent::RegisterFailed(e.to_string()));
+                continue;
+            }
+        };
+
+        next = match run_session(
+            parts,
+            &mut cmd_rx,
+            &call_ctl_tx,
+            &routes,
+            &overrides,
+            &ui,
+            &tap,
+        )
+        .await
+        {
+            SessionExit::Shutdown => break,
+            SessionExit::Reload(identity) => Some(identity),
+            SessionExit::Idle => None,
+        };
+    }
+
+    info!("SIP worker stopped");
+}
+
+/// 一轮 session 主循环: 注册/入向分发/dialog 状态循环常驻, UI 命令逐条处理.
 /// 三个常驻 future 只创建一次, loop 里 select 复用 (每次重建
 /// incoming_transactions 会丢包, state_receiver 更是 move 语义).
 ///
 /// # Arguments
 ///
-/// * `identity`: 注册身份 (启动时构造 `SipClient`)
+/// * `parts`: build_session 产物 (client 及其伴生状态)
+/// * `cmd_rx`: UI 命令接收端; 跨 session 复用
+/// * `call_ctl_tx`: 通话槽位 (外层稳定持有)
+/// * `routes`: re-INVITE 路由表 (外层稳定持有)
 /// * `overrides`: CLI 覆盖项, 每通电话读取 kv 时保持覆盖优先级
-/// * `cmd_rx`: UI 命令接收端, channel 关闭时 worker 退出
 /// * `ui`: 事件回投句柄
 /// * `tap`: 视频帧回调
 ///
-/// returns: Result<()> — setup 失败 / 任意常驻循环出错则返回 Err
-///
-/// # Examples
-///
-/// ```
-///
-/// ```
-async fn run(
-    identity: SipIdentity,
-    overrides: GuiSipOverrides,
-    mut cmd_rx: UnboundedReceiver<WorkerCmd>,
-    ui: UiHandle,
-    tap: VideoFrameSink,
-) -> Result<()> {
-    let (client, credential, state_sender, state_receiver, local) = setup(&identity, &ui).await?;
+/// returns: SessionExit — Shutdown / Reload / Idle; 返回前旧 client 已停止
+async fn run_session(
+    parts: SessionParts,
+    cmd_rx: &mut UnboundedReceiver<WorkerCmd>,
+    call_ctl_tx: &CallCtlTx,
+    routes: &CallRoutes,
+    overrides: &GuiSipOverrides,
+    ui: &UiHandle,
+    tap: &VideoFrameSink,
+) -> SessionExit {
+    let SessionParts {
+        identity,
+        client,
+        credential,
+        state_sender,
+        state_receiver,
+        local,
+    } = parts;
 
-    let routes: CallRoutes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let call_ctl_tx: CallCtlTx = Arc::new(parking_lot::Mutex::new(None));
+    // endpoint 只在本 session 活跃时启动; reload 预构造阶段不建收包循环.
+    let endpoint = client.spawn_endpoint();
 
     let on_incoming_call = make_incoming_handler(
         call_ctl_tx.clone(),
@@ -166,7 +262,11 @@ async fn run(
         }
     };
 
-    info!(server = %identity.server, username = %identity.username, "SIP worker started");
+    info!(
+        server = %identity.server,
+        username = %identity.username,
+        "SIP session started"
+    );
 
     let mut reg = Box::pin(client.process_register());
     let mut incoming = Box::pin(client.run_incoming_loop(&state_sender));
@@ -179,13 +279,21 @@ async fn run(
     let mut client_status = client.status();
     let mut status_open = true;
     let mut reg_done = false;
-    loop {
+    let mut registered = false;
+
+    let exit = loop {
         tokio::select! {
             r = client_status.changed(), if status_open => {
                 match r {
                     Ok(()) => {
-                        if client_status.borrow_and_update().registered {
-                            ui.post(UiEvent::Registered);
+                        let state = client_status.borrow_and_update();
+                        if state.registered {
+                            if !registered {
+                                registered = true;
+                                ui.post(UiEvent::Registered);
+                            }
+                        } else {
+                            registered = false;
                         }
                     }
                     Err(e) => {
@@ -194,41 +302,114 @@ async fn run(
                     },
                 }
             }
-            r = &mut reg => {
-                warn!(result = ?r, "register loop exited");
-                let reason = match r {
-                    Err(e) => format!("{e}"),
-                    // 正常退出无系统错误: detail 留空, 前端只显示 kind 文案
-                    Ok(()) => String::new(),
-                };
-                ui.post(UiEvent::RegisterFailed(reason));
+            r = &mut reg, if !reg_done => {
                 reg_done = true;
-                break;
+                match r {
+                    Ok(()) => {
+                        info!("register loop exited cleanly");
+                        break SessionExit::Shutdown;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "register loop exited");
+                        ui.post(UiEvent::RegisterFailed(e.to_string()));
+                        break SessionExit::Idle;
+                    }
+                }
             }
             r = &mut incoming => {
                 if let Err(e) = r {
                     warn!(error = %e, "incoming request loop error");
                 }
-                break;
+                ui.post(UiEvent::RegisterFailed("SIP 收包循环异常退出".into()));
+                break SessionExit::Idle;
             }
             r = &mut state_loop => {
                 if let Err(e) = r {
                     warn!(error = %e, "dialog state loop error");
                 }
-                break;
+                ui.post(UiEvent::RegisterFailed("SIP 状态循环异常退出".into()));
+                break SessionExit::Idle;
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
                     info!("UI command channel closed, worker exiting");
-                    break;
+                    break SessionExit::Shutdown;
                 };
-                handle_cmd(cmd, &client, &credential, &state_sender, &call_ctl_tx, &routes, &ui, &tap, &overrides, local);
+                match cmd {
+                    WorkerCmd::ReloadIdentity => {
+                        if let Some(identity) = try_reload(call_ctl_tx, routes, overrides, ui) {
+                            info!(
+                                server = %identity.server,
+                                username = %identity.username,
+                                "SIP session reloading"
+                            );
+                            break SessionExit::Reload(identity);
+                        }
+                    }
+                    cmd => handle_cmd(
+                        cmd,
+                        &client,
+                        &credential,
+                        &state_sender,
+                        call_ctl_tx,
+                        routes,
+                        ui,
+                        tap,
+                        overrides,
+                        local,
+                    ),
+                }
             }
         }
+    };
+
+    // 旧 future 先收尾, 再让 client 在本函数结束时 drop; 这样新 session
+    // 不会和旧 client 的 REGISTER / 收包循环重叠.
+    shutdown(&client, reg, reg_done, call_ctl_tx).await;
+    if tokio::time::timeout(Duration::from_secs(2), endpoint)
+        .await
+        .is_err()
+    {
+        warn!("endpoint serve loop did not stop within 2s");
+    }
+    exit
+}
+
+/// 应用并重连的前置检查: 空闲 + 严格解析.
+/// 忙/解析失败时已向 UI 报错并返回 None, 调用方继续旧 session.
+fn try_reload(
+    call_ctl_tx: &CallCtlTx,
+    routes: &CallRoutes,
+    overrides: &GuiSipOverrides,
+    ui: &UiHandle,
+) -> Option<SipIdentity> {
+    let slot_busy = call_ctl_tx.lock().is_some();
+    let route_count = routes.lock().unwrap_or_else(|e| e.into_inner()).len();
+    info!(slot_busy, route_count, "reload identity requested");
+
+    if slot_busy || route_count > 0 {
+        warn!(
+            slot_busy,
+            route_count, "reload identity rejected: call resources not released"
+        );
+        ui.post(UiEvent::Notify(
+            Notice::warn(NoticeKind::Raw).with_detail("通话资源回收中，请稍后再试"),
+        ));
+        return None;
     }
 
-    shutdown(&client, reg, reg_done, &call_ctl_tx).await;
-    Ok(())
+    match resolve_apply_identity(overrides) {
+        Ok(identity) => {
+            ui.post(UiEvent::Reloading {
+                account: format!("{}@{}", identity.username, identity.server.ip()),
+            });
+            Some(identity)
+        }
+        Err(e) => {
+            post_apply_error(ui, &e);
+            None
+        }
+    }
 }
 
 /// 收尾: 进行中通话补 BYE (给通话任务留 BYE 窗口), 停 client, 等注销跑完
