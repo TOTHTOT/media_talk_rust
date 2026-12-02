@@ -3,6 +3,10 @@
 //! 25fps 级别的 invoke 开销可接受, 不做帧丢弃节流 (YAGNI).
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 只打一次首帧尺寸: 用于确认对端实际分辨率和 tap 缓冲大小
+static FIRST_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// 清空视频帧: 流停止后最后一帧会残留在 video-frame 属性上, 停流路径
 /// (通话结束/监控停止) 必须调本函数复位. 两个消费页 (in_call/monitor) 的
@@ -33,6 +37,15 @@ pub fn make_frame_sink(ui: slint::Weak<crate::MainWindow>) -> ipcam_gst::VideoFr
                 return;
             }
             let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(f.width, f.height);
+            if !FIRST_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    width = f.width,
+                    height = f.height,
+                    stride = f.stride,
+                    bytes = f.data.len(),
+                    "video tap first frame"
+                );
+            }
             let dst = buf.make_mut_bytes();
             for y in 0..f.height as usize {
                 let src = &f.data[y * f.stride..y * f.stride + row];

@@ -37,8 +37,35 @@ pub use rtp_send::{
 
 fn ensure_init_internal() -> Result<(), GstStreamError> {
     static DONE: OnceLock<Result<(), GstStreamError>> = OnceLock::new();
-    DONE.get_or_init(|| gst::init().map_err(|e| GstStreamError::Init(format!("gst init: {e}"))))
-        .clone()
+    DONE.get_or_init(|| {
+        gst::init().map_err(|e| GstStreamError::Init(format!("gst init: {e}")))?;
+        demote_hw_decoders();
+        Ok(())
+    })
+    .clone()
+}
+
+/// 默认把 D3D11/D3D12 硬解降到 NONE.
+///
+/// `uridecodebin3` 会自动选 `d3d12h264dec`; 即使源只有 CIF, 它也会建
+/// 一组 8MB 的 D3D12 surface 池, 通话结束后这部分留在进程里 (实测
+/// 稳定占用 109.5MB -> 69.6MB). 需要硬解时设 `DMAKE_HW_DECODE=1`.
+fn demote_hw_decoders() {
+    if std::env::var_os("DMAKE_HW_DECODE").is_some() {
+        return;
+    }
+    let registry = gst::Registry::get();
+    for name in [
+        "d3d12h264dec",
+        "d3d11h264dec",
+        "d3d12h265dec",
+        "d3d11h265dec",
+    ] {
+        if let Some(feature) = registry.lookup_feature(name) {
+            tracing::info!(decoder = name, "demote hardware decoder");
+            feature.set_rank(gst::Rank::NONE);
+        }
+    }
 }
 
 /// 探测 GStreamer 元件是否可用 (内部先确保 gst 已初始化).
