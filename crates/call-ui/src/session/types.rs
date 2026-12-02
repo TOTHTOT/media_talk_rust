@@ -12,6 +12,7 @@ use rsipstack::sip as rsip;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::app::UiEvent;
 use crate::bridge::UiHandle;
 pub use crate::bridge::WorkerCmd;
 
@@ -201,18 +202,32 @@ pub type CallCtlTx = Arc<Mutex<Option<mpsc::Sender<WorkerCmd>>>>;
 /// 每通电话的退出清理: 占线槽位 + re-INVITE 路由.
 ///
 /// 正常路径调用 `clear()`; panic 或任务 abort 跳过 `clear()` 时由 Drop
-/// 兜底, 避免永久占线或死路由.
+/// 兜底: 先补发 `UiEvent::Failed` 让 UI 回 Idle, 再清槽位/路由.
 pub(crate) struct CallGuard {
     slot: CallCtlTx,
     route: Option<(CallRoutes, DialogId)>,
+    /// panic/abort 时补发 Failed, 让 UI 回 Idle; 正常 clear 路径不持有.
+    ui: Option<UiHandle>,
     armed: bool,
 }
 
 impl CallGuard {
+    #[cfg(test)]
     pub fn new(slot: CallCtlTx) -> Self {
         Self {
             slot,
             route: None,
+            ui: None,
+            armed: true,
+        }
+    }
+
+    /// 生产路径: 异常退出时除了清 slot/路由, 还要让 UI 回 Idle.
+    pub fn with_ui(slot: CallCtlTx, ui: UiHandle) -> Self {
+        Self {
+            slot,
+            route: None,
+            ui: Some(ui),
             armed: true,
         }
     }
@@ -256,6 +271,17 @@ impl CallGuard {
 impl Drop for CallGuard {
     fn drop(&mut self) {
         if self.armed {
+            // 先发终态事件再释放槽位: 新通话必须等事件入队后才能占槽,
+            // 避免旧 Failed 迟到把新通话打回 Idle.
+            if let Some(ui) = &self.ui {
+                // Drop 可能发生在 panic unwind 中; 不让 UI 投递失败变成
+                // double panic, 清理动作必须继续.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ui.post(UiEvent::Failed {
+                        reason: "通话任务异常退出".into(),
+                    });
+                }));
+            }
             *self.slot.lock() = None;
             self.clear_route();
         }

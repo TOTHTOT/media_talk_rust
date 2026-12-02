@@ -341,29 +341,44 @@ file dist/media_talk_rust   # ARM aarch64
 
 ## 已知问题
 
-1. ~~RTSP Digest 鉴权~~ **已实现** (7.8.1)。`RtspConfig::with_credentials(u,p)`
+1. [x] **RTSP Digest 鉴权** — 已实现 (7.8.1)。`RtspConfig::with_credentials(u,p)`
    传入凭据;`send_method` 收到 401 + `WWW-Authenticate: Digest ...` 时按
    RFC 7616 计算 `HA1/HA2/response` 自动重发原请求,覆盖 qop=auth 与无 qop
    两种形态。
-2. **暂停** — 当前实现 `OPTIONS / DESCRIBE / SETUP / PLAY / TEARDOWN`,
-   未实现 `PAUSE`。
-3. **音频** — `gst` 路径下音频帧经 `AudioPacket` 回调暴露,`--audio-out` 可在
-   管线内解码播到板端扬声器 (G.711/AAC); 网页 fMP4 音轨仍未做 (MSE 兼容性
-   评估后另行扩展 muxer)。非 gst 构建无拉流能力。
-4. **重连** — `gst` 路径下 bus ERROR/EOS 触发指数退避整管线重建 (1s→30s,
+2. [ ] **暂停** — 当前实现 `OPTIONS / DESCRIBE / SETUP / PLAY / TEARDOWN`,
+   仍未实现 `PAUSE`。
+3. [x] **音频** — 板端扬声器支持 G.711/AAC; 网页播放已改走 WebRTC/Opus,
+   浏览器可接收音频。旧 fMP4 音轨不再是当前播放路径。
+4. [x] **重连** — `gst` 路径下 bus ERROR/EOS 触发指数退避整管线重建 (1s→30s,
    默认无限); 旧自研 `play_loop` 已随 T018 退役删除。
-5. **MPP FFI** — `bindgen` 由板端 `mpp-bindgen` 子命令在板子目录里生成;
-   dev 主机上是 stub,无真实 FFI 调用。
-6. **H.265** — fMP4 复用器只写 H.264 路径;HEVC 在 v2 加入。
-7. **WebRTC / metrics / `/api/sessions` 鉴权** — 列入 8.x stretch,未实现。
-8. 电话拨打一段时间会自动挂断
-9. 接收视频电话正常，拨打不支持对端和本机都没画面和声音
-10. e7f87f98b5b5cc5037fec7c23b4474619fc8d8fc 深入分析这个修改
-11. ui框架和gui的启动命令参数需要整合，有参数传入优先参数否则使用配置
-12. **通话接收端音画同步** — `rtp_recv` 的视频/音频两路完全独立，各自从 udpsrc 经 depay/decode 到 autovideosink/autoaudiosdk，无 jitter buffer / PTS 对齐机制；网络抖动时可能出现音画错位。发送侧 `udpsink sync=true` 按 PTS 限速，录像（mpegtsmux）可保证 TS 流内 PTS 正确。接收侧如需顽健同步，应引入 `rtpbin` 替代裸 udpsrc（额外引入 ~150-200ms 延迟，换来 jitter buffer + RTCP Remb）。
-13. ICE 与 Linphone 互通：PBX 要 SDP 透传必须关 `[recording]`；桌面音频已通，视频（BUNDLE/双 agent）和手机（component 2/NAT）仍待解决，见 `docs/pitfalls.md` 的 “SIP + ICE 互通”。
-14. 优化i18n 目前都是`@tr("中文")` 这种不太好
-15. 实现 component 2 以及rtcp命令解析
+5. [ ] **MPP FFI** — dev 主机上是 decoder stub; `mpp-bindgen` 目前也只打印
+   stub 提示,尚未真正生成板端 FFI 绑定。
+6. [x] **H.265** — 当前 WebRTC 链路已支持 `rtph265depay + h265parse`,
+   本地 tap 解码使用 `avdec_h265`; 旧 fMP4 复用器不再是当前播放路径。
+7. [ ] **WebRTC / metrics / `/api/sessions` 鉴权**
+   - [x] WebRTC — 已由 `webrtcsink` 和浏览器 WebRTC 客户端实现。
+   - [ ] metrics 与 `/api/sessions` 鉴权 — 仍未实现。
+8. [ ] **电话拨打一段时间会自动挂断** — 尚未确认修复,需要按实际通话日志定位。
+9. [x] **拨打时本端无画面和声音** — 已通过共享 GSocket 实现对称 RTP
+   (commit `e7f87f9`),保证 SDP 声明端口、发包源端口和监听端口一致;
+   `ipcam-sip/tests/self_call.rs` 覆盖双向音视频接收。
+10. [x] **分析 commit `e7f87f9`** — 根因、互通条件与实现已记录在
+    `docs/pitfalls.md` 的“对称 RTP: udpsrc/udpsink 必须共享 socket”。
+11. [x] **UI 框架与 GUI 启动参数整合** — `call-ui/src/sip_settings.rs`
+    的 `resolve` 已实现 CLI 参数优先,缺省读取 kv 配置,再回退内置默认值。
+12. [ ] **通话接收端音画同步** — `rtp_recv` 的视频/音频两路仍各自独立,
+    没有引入 `rtpbin` 的 jitter buffer / PTS 对齐机制; 网络抖动时可能出现
+    音画错位。发送侧 `udpsink sync=true` 按 PTS 限速,录像可保证 TS 流内
+    PTS 正确。
+13. [ ] **ICE 与 Linphone 互通** — 桌面音频已通,PBX 要 SDP 透传必须关
+    `[recording]`; 视频 BUNDLE/双 agent 和手机 component 2/NAT 仍待解决,
+    见 `docs/pitfalls.md` 的“SIP + ICE 互通”。
+14. [ ] **component 2 与 RTCP 命令解析** — `ipcam-ice` 底层已有 components
+    参数,但 GUI 通话仍只用 component 1,RTCP component 2 建链及 RTCP 命令
+    解析尚未实现。
+15. [ ] call-ui下的源码文件有些可以整理到 misc 模块下
+16. [ ] 通讯录列表头像没居中, 而且按钮没生效, 拨号界面参考280m
+17. [ ] 警告提示有bug 目前是全屏, 考虑直接复用toast
 ## 代码索引 (repowise)
 
 本仓库用 [repowise](https://github.com/repowise-dev/repowise) 建代码索引:

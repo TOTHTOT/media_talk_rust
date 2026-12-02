@@ -153,6 +153,87 @@ None** — 而管线启动做状态切换时 bus 会短暂 flushing. 线程误�
 `RtpSender::stop()`/Drop 负责. **教训: GStreamer 里任何 "读到结束" 的
 循环, 退出条件都要区分 "消息说结束" 和 "迭代器本身结束".**
 
+### 回调捕获 pipeline 强引用: stop 后端口/socket 不释放
+
+**现象**: 第一通挂断后拨第二通, 日志出现:
+
+```text
+WARN call_ui::session::types: preferred RTP ports unavailable,
+  fall back to ephemeral
+  error=Error binding to address 192.168.11.17:40000:
+  通常每个套接字地址(协议/网络地址/端口)只允许使用一次。
+  requested=RtpPorts { audio: 40000, video: 40002 }
+  actual=RtpPorts { audio: 55719, video: 55720 }
+```
+
+SDP offer 从配置的 40000/40002 退回临时端口. 而且 `Terminated` 之后
+5 秒还能看到上一通的 `rtp receiver stats`, 说明旧媒体管线并没有真正结束.
+
+**根因**: 发送/ICE 媒体为了让动态 `pad-added` 回调能往 pipeline 里加
+发送链, 捕获了 pipeline 的强引用:
+
+```rust
+// rtp_send/sender.rs
+let pipeline_cb = pipeline.clone(); // Arc<gst::Pipeline>
+plug_uri_source(pipeline, &uri, TrackKind::Video, move |pad| {
+    link_video_send_chain(&pipeline_cb, &pad, ...)
+})?;
+
+// ice_media.rs
+let pipeline_cb = pipeline.clone(); // gst::Pipeline (GObject ref)
+plug_uri_source(pipeline, &uri, TrackKind::Video, move |pad| {
+    link_video_send(&pipeline_cb, &pad, ...)
+})?;
+```
+
+回调被挂在 pipeline 内部的 `uridecodebin3` 上, 于是形成:
+
+```text
+pipeline -> element -> 回调 -> Pipeline -> element -> ...
+```
+
+`RtpSender` / `IceMediaHandle` 的 Drop 只释放自己持有的那份引用;
+元素回调里的强引用还在, Arc/GObject 引用计数永远不归零. pipeline 不
+析构, `udpsink` / `nicesink` 就不会 dispose, 它们 `"socket"` 属性引用的
+GSocket 也不会释放, 端口于是被永久占住. **`set_state(Null)` 只是停止
+流, 不会打破引用环, 也不会销毁元素.**
+
+**为什么之前没发现**: 单通测试只验证"能打通", 不检查挂断后端口是否
+释放; 泄漏本身不报错, 只有下一通重新绑定同一端口才暴露. 另外 Rust 的
+`Arc` 与 GObject 的 refcount 是两层计数, `pipeline.clone()` 看起来像
+普通共享, 实际很容易在回调边界形成环.
+
+**解法** (commit `7c03893`):
+
+- 发送回调不再捕获强引用:
+  - `Arc<gst::Pipeline>` 用 `Arc::downgrade`;
+  - `gst::Pipeline` 用 `gst::glib::WeakRef`.
+  回调触发时 `upgrade()`, 取不到就返回错误.
+- `stop()` 在 `set_state(Null)` 后调用 `pipeline.state(1s)` 等切换完成;
+  ICE 路径必须先等 pipeline 到 Null 再 `agent.close()`, 否则
+  `nicesink`/`nicesrc` 的流线程可能还在引用 agent.
+- bus 线程不要用 `bus.iter()` 永久阻塞, 改 `timed_pop(200ms)` +
+  `stop_flag` 轮询; stop 后最多 200ms 退出, 避免拖住 pipeline 释放.
+- 接收器只有录像 (`path.is_some()`) 才等 5s EOS 冲刷 muxer; 普通通话
+  直接切 Null, 避免 5s 等待拖住 socket 释放.
+
+**排查方法**:
+
+- 连续拨两通, 第二通日志应重新出现
+  `recv sockets bound at requested ports ... actual=40000/40002`.
+- 挂断后 `netstat -ano | findstr :40000` 检查本进程是否仍占端口.
+- 看到 `preferred RTP ports unavailable` 先区分: 端口真的被别的进程
+  占了, 还是上一通 pipeline 没析构.
+
+**教训**:
+
+- 给 GStreamer 元素的回调捕获 pipeline/父 bin 时, 默认用 Weak;
+  元素生命周期由 pipeline 管, 回调再强引用 pipeline 就是环.
+- `set_state(Null)` ≠ 析构. 要释放端口/agent, 必须保证 pipeline 引用
+  计数归零; 需要异步状态切换时, `stop()` 要显式等待.
+- 资源泄漏最好用"资源能否再次申请"做回归检查, 比看日志里有没有报错
+  更可靠.
+
 ### SPS/PPS 必须按秒级周期重发
 
 **现象**: 信令全通, 设备端连视频解码器都不初始化 (日志里没有
@@ -412,6 +493,26 @@ Windows 把单播包全投给先绑者 — 后绑方收端 stats 永远 0 包, �
 **遗留**: 中继 latch 有会话级缓存 — 修复部署后的第一次拨打若旧会话
 latch 未过期可能仍不通, 稍候重拨自愈; 反复 0 包时先看日志有无 bind
 失败 WARN, 区分"端口冲突"与"中继缓存".
+
+## RTP 接收音画同步 (待处理)
+
+**现象**: 局域网稳定时音视频可能看似正常, 网络抖动时可能出现音画错位.
+`autoaudiosink` 只负责选择音频输出设备并播放, 不会自动与自定义
+`video_tap` 做唇同步.
+
+**定位**: 问题在 `ipcam-gst` 的 RTP 接收封装, 不是 GStreamer 底层缺能力,
+也不能只在 call-ui 层补救:
+
+- `rtp_recv/receiver.rs` 用两个裸 `udpsrc` 分别收音频和视频, 没有接入
+  `rtpbin` 的 jitter buffer / RTP 时间戳 / RTCP 管理.
+- `rtp_recv/config.rs` 只有 `video_tap`, 音频直接进 `autoaudiosink`,
+  没有统一的音视频同步接口.
+- 视频 tap 回调只保留最新帧并立即交给 UI, 没有根据两路 PTS 做播放调度.
+
+**后续方向**: 优先评估用 `rtpbin` 统一接收两路 RTP, 保留现有视频 tap、
+对称 RTP socket 和统计能力, 再验证同步精度与额外延迟. 单纯增加一个
+`audio_tap` 回调并不能解决问题; 若坚持自定义调度, 必须同时取得两路样本
+的 PTS 并统一安排播放. README 已知问题第 12 项在此项完成前保持未勾选.
 
 ## SIP + ICE 互通 (2026-11)
 

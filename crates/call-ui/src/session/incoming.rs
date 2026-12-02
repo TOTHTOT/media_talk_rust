@@ -48,7 +48,7 @@ pub(super) async fn handle_incoming(
     call_ctl_tx: CallCtlTx,
     routes: CallRoutes,
 ) {
-    let mut guard = CallGuard::new(call_ctl_tx);
+    let mut guard = CallGuard::with_ui(call_ctl_tx, ctx.ui.clone());
     guard.watch_route(routes, dialog.id());
     let res = incoming_inner(&dialog, &mut ctx).await;
     finish_call(&ctx.ui, "incoming call", res);

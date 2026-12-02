@@ -46,7 +46,7 @@ pub(super) async fn handle_outgoing(
     slot: CallCtlTx,
     mut ctx: OutgoingCtx,
 ) {
-    let mut guard = CallGuard::new(slot);
+    let mut guard = CallGuard::with_ui(slot, ctx.base.ui.clone());
     let res = outgoing_inner(dialog_layer, state_sender, &mut guard, &mut ctx).await;
     finish_call(
         &ctx.base.ui,
