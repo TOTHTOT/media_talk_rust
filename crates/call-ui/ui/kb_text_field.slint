@@ -89,9 +89,16 @@ export component KbTextField inherits Rectangle {
         );
     }
 
+    // 宽度由父布局决定; preferred-width 置 0, 避免 TextInput 的文本
+    // 内容反过来把字段/卡片撑宽.
+    width: 100%;
+    min-width: 0;
+    preferred-width: 0;
     height: layout.preferred-height;
 
     layout := VerticalLayout {
+        width: 100%;
+        preferred-width: 0;
         spacing: KitMetrics.help-gap(root.theme);
         alignment: start;
 
@@ -105,6 +112,7 @@ export component KbTextField inherits Rectangle {
         }
 
         field := Rectangle {
+            width: 100%;
             height: root.theme.spacing.unit * 12;
             background: root.theme.surface;
             border-radius: root.theme.shape.radius-control;
@@ -112,27 +120,54 @@ export component KbTextField inherits Rectangle {
             border-color: input.has-focus ? root.theme.accent : root.theme.border-subtle;
 
             HorizontalLayout {
+                width: 100%;
                 padding-left: root.theme.spacing.unit * 3;
                 padding-right: root.theme.spacing.unit * 2;
                 spacing: root.theme.spacing.unit;
 
-                input := TextInput {
+                input-clip := Rectangle {
                     horizontal-stretch: 1;
                     height: 100%;
-                    text <=> root.text;
-                    input-type: root.input-type;
-                    single-line: true;
-                    font-family: root.theme.typography.family;
-                    font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
-                    color: root.theme.text-primary;
-                    selection-background-color: root.theme.accent;
-                    selection-foreground-color: root.theme.on-accent;
-                    vertical-alignment: center;
-                    edited => {
-                        root.edited(root.text);
-                    }
-                    accepted => {
-                        root.accepted(root.text);
+                    clip: true;
+
+                    input := TextInput {
+                        // TextInput 不会自动跟随光标滚动: 文本宽度超过
+                        // 可视区时, 手动平移 x 让光标留在框内.
+                        x: 0px;
+                        width: max(parent.width, self.preferred-width);
+                        height: 100%;
+                        text <=> root.text;
+                        input-type: root.input-type;
+                        // TextInput 自带 text-input 角色; 补 label 让
+                        // Windows UI Automation / windows-mcp 能按名称定位.
+                        accessible-label: root.label;
+                        accessible-description: root.supporting-text;
+                        single-line: true;
+                        font-family: root.theme.typography.family;
+                        font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
+                        color: root.theme.text-primary;
+                        selection-background-color: root.theme.accent;
+                        selection-foreground-color: root.theme.on-accent;
+                        vertical-alignment: center;
+                        cursor-position-changed(cursor-position) => {
+                            if (input.preferred-width <= input-clip.width) {
+                                input.x = 0px;
+                            } else if (cursor-position.x + input.x < root.theme.spacing.unit) {
+                                input.x = root.theme.spacing.unit - cursor-position.x;
+                            } else if (cursor-position.x + input.x
+                                > input-clip.width - root.theme.spacing.unit - input.text-cursor-width) {
+                                input.x = input-clip.width
+                                    - root.theme.spacing.unit
+                                    - cursor-position.x
+                                    - input.text-cursor-width;
+                            }
+                        }
+                        edited => {
+                            root.edited(root.text);
+                        }
+                        accepted => {
+                            root.accepted(root.text);
+                        }
                     }
                 }
 

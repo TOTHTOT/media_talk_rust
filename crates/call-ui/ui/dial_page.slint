@@ -34,7 +34,10 @@ export component DialPage inherits Rectangle {
             spacing: 10px;
 
             ContactsCard {
-                horizontal-stretch: 1;
+                // 响应式: 固定占页面宽度的 30%, 不随输入内容撑宽;
+                // 剩余宽度由拨号盘吃满.
+                width: 30%;
+                min-width: 0;
                 contacts: root.contacts;
                 add-contact(name, num) => { root.add-contact(name, num); }
                 update-contact(id, name, num) => { root.update-contact(id, name, num); }
@@ -45,7 +48,7 @@ export component DialPage inherits Rectangle {
             }
 
             dialpad := Dialpad {
-                horizontal-stretch: 3;
+                horizontal-stretch: 1;
                 dial(num) => { root.dial(num); }
             }
         }

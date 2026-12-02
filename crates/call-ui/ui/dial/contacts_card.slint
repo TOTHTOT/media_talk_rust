@@ -43,8 +43,13 @@ export component ContactsCard inherits Rectangle {
     }
 
     VerticalLayout {
+        // 撑满卡片: 否则布局按内容 preferred-width 走, KbTextField 会随
+        // 输入文本变长而把整张卡撑宽.
+        width: 100%;
+        height: 100%;
         padding: root.theme.spacing.unit * 5;
         spacing: root.theme.spacing.unit * 3;
+        alignment: start;
 
         Text {
             vertical-stretch: 0;
@@ -57,6 +62,8 @@ export component ContactsCard inherits Rectangle {
 
         // 添加/编辑表单 (编辑时点列表行的铅笔载入). KbTextField 聚焦弹屏幕键盘
         name-input := KbTextField {
+            width: 100%;
+            min-width: 0;
             vertical-stretch: 0;
             label: @tr("姓名");
             commit-seq: KeyboardCtx.commit-seq;
@@ -65,6 +72,8 @@ export component ContactsCard inherits Rectangle {
         }
 
         number-input := KbTextField {
+            width: 100%;
+            min-width: 0;
             vertical-stretch: 0;
             label: @tr("号码");
             commit-seq: KeyboardCtx.commit-seq;
