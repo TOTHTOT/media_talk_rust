@@ -69,6 +69,12 @@ export component AppIcon inherits Rectangle {
     in property <brush> tint;
     in property <int> badge: 0;
 
+    // 自定义卡片按钮: 必须显式声明无障碍角色/名称, Windows UI Automation
+    // (AccessKit) 才能把它暴露成按钮; 否则自动化工具只能靠截图猜坐标.
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
     background: root.theme.surface;
     border-width: root.theme.shape.border-width;
     border-color: root.theme.border-subtle;
@@ -109,6 +115,8 @@ export component AppIcon inherits Rectangle {
             height: root.box * 0.55;
             source: root.icon;
             colorize: #ffffff;
+            // 装饰图标不单独暴露, 避免无障碍树出现重复节点.
+            accessible-role: none;
         }
     }
 
@@ -123,6 +131,8 @@ export component AppIcon inherits Rectangle {
         font-weight: root.theme.typography.weight-medium;
         horizontal-alignment: center;
         vertical-alignment: center;
+        // 名称由父级 accessible-label 提供, 避免 Text 重复暴露.
+        accessible-role: none;
     }
 
     if root.badge > 0: KitBadge {
