@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-03
+goal: "Finish the Slint Kit migration: no custom control behavior, no custom SVG
+  icon set, responsive text layout, verified on Windows and RK3566."
