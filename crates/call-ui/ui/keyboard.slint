@@ -1,125 +1,69 @@
 // 屏幕键盘: 底部滑出面板, 纯触屏 (QWERTY 字母区 zh/en 共用 + 数字符号页).
 // 布局参考 iOS 中文键盘: 顶部工具栏 (候选/预编辑 + ▼ 收起), 字母键带
 // 数字/符号小标 (长按 500ms 输入小标), 白色圆角键浅灰底, 底行
-// 123/,/空格/。/中英/完成(蓝色高亮). 上屏走 main.slint 根部 kb-commit-*
-// 属性拍振, 由聚焦的 KbTextField 消费.
+// 123/,/空格/。/中英/完成(蓝色高亮). 上屏由 Rust 派发原生按键事件,
+// 由当前聚焦的 KitTextField 原生编辑器消费.
 import {
+    ButtonIntent,
+    ControlSize,
+    ControlWidth,
+    IconGlyph,
+    KitIcon,
     KitMetrics,
+    KitPressable,
     KitScrollArea,
     KitTheme,
     KitThemeContext,
     ScrollAxes,
     TypographyRole,
 } from "@kit";
+import { LucideIcons } from "@kit-icons/all.slint";
 
-// 单个按键. 三态配色 (iOS 惯例): 默认白底字母键, gray 功能键 (浅灰),
-// accent 高亮键 (完成, 蓝). 小标 sub-label 做数字/符号提示 (纯展示).
-// enabled=false 时置灰且不响应 (如中文不可用时置灰中英键).
-component KbKey inherits Rectangle {
-    property <KitTheme> theme: KitThemeContext.current;
+// 单个按键: 继承 KitPressable, 复用点击/焦点/无障碍/长按连发;
+// 小标长按用 pressed + Timer + activation-allowed 抑制主键.
+component KbKey inherits KitPressable {
     in property <string> label: "";
     in property <string> sub-label: "";
-    in property <image> icon;
+    in property <IconGlyph> icon;
     in property <bool> gray: false;
     in property <bool> accent: false;
     in property <bool> enabled: true;
-    // 长按连发 (退格用): 按下立即上屏一次, 500ms 后进入 90ms 连发, 松手停
     in property <bool> auto-repeat: false;
 
     callback tapped(string);
 
-    // 抑制本次 click: 长按小标/连发键在触发源即置位 (松手时的 clicked
-    // 可能先于 pointer-event(up) 派发, 届时再置已晚). 每次按下清零,
-    // 防上次残留的抑制吃掉下一次点击.
-    property <bool> suppress-click: false;
+    // 小标长按触发后抑制主键 activated; 每次按下时复位.
+    private property <bool> suppress: false;
 
-    repeat-delay := Timer {
-        interval: 500ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            repeat-timer.running = true;
-            if touch.pressed && root.enabled {
-                root.tapped(root.label);
-            }
-        }
-    }
+    intent: root.accent ? ButtonIntent.primary : root.gray ? ButtonIntent.outline : ButtonIntent.secondary;
+    control-size: ControlSize.comfortable;
+    padding-block: 0px;
+    control-width: ControlWidth.fill;
+    disabled: !root.enabled;
+    focus-on-pointer: false;
+    repeat-on-hold: root.auto-repeat;
+    accessible-name: root.label != "" ? root.label : @tr("退格");
 
-    repeat-timer := Timer {
-        interval: 90ms;
-        running: false;
-        triggered => {
-            if !touch.pressed {
-                self.running = false;
-            } else if root.enabled {
-                root.tapped(root.label);
-            }
-        }
-    }
+    activation-started => { root.suppress = false; }
+    activation-allowed => { return !root.suppress; }
+    activated => { root.tapped(root.auto-repeat ? "" : root.label); }
 
-    // 小标长按输入: 按住即发 sub-label (数字/符号), 快按仍是主键值.
-    // 触发即置抑制, 松手的 clicked 不再补发主键值.
     sub-delay := Timer {
         interval: 300ms;
-        running: false;
+        running: root.pressed && !root.suppress && root.sub-label != "" && root.enabled;
         triggered => {
-            self.running = false;
-            if touch.pressed && root.enabled && root.sub-label != "" {
-                root.suppress-click = true;
-                root.tapped(root.sub-label);
-            }
+            root.suppress = true;
+            root.tapped(root.sub-label);
         }
     }
 
-    height: 46px;
-    horizontal-stretch: 1; // 默认等宽铺满整行, 实例可覆盖 (空格 4 键宽等)
-    background: root.accent
-        ? root.theme.accent
-        : root.gray ? root.theme.pressed : root.theme.surface;
-    border-width: root.theme.shape.border-width;
-    border-color: root.theme.border-subtle;
-    border-radius: root.theme.shape.radius-control;
-    clip: true;
-    opacity: root.enabled ? 1 : 0.45;
-
-    touch := TouchArea {
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down {
-                root.suppress-click = false; // 新一次按下, 清掉上次残留抑制
-                if root.auto-repeat && root.enabled {
-                    // 连发键按下即上屏一次 (不等 click), 并启动长按连发
-                    root.tapped(root.label);
-                    root.suppress-click = true;
-                    repeat-delay.running = true;
-                } else if root.sub-label != "" && root.enabled {
-                    sub-delay.running = true;
-                }
-            } else if event.kind == PointerEventKind.up {
-                repeat-delay.running = false;
-                repeat-timer.running = false;
-                sub-delay.running = false;
-            }
-        }
-
-        clicked => {
-            if root.suppress-click {
-                root.suppress-click = false;
-                return;
-            }
-            if root.enabled {
-                root.tapped(root.label);
-            }
-        }
-    }
-
-    // 内容区整体垂直居中: 有/无小标都居中, 不再顶部 padding 堆叠
     VerticalLayout {
         width: 100%;
         height: 100%;
         alignment: center;
+        cross-axis-alignment: center;
 
         if root.sub-label != "": Text {
-            height: 15px;
             text: root.sub-label;
             color: root.accent ? root.theme.on-accent : root.theme.text-secondary;
             font-family: root.theme.typography.family;
@@ -130,30 +74,23 @@ component KbKey inherits Rectangle {
 
         if root.label != "": Text {
             text: root.label;
-            color: root.accent ? root.theme.on-accent : root.theme.text-primary;
+            color: root.disabled ? root.recipe.disabled-foreground : root.recipe.foreground;
             font-family: root.theme.typography.family;
             font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
             horizontal-alignment: center;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 
-    if root.icon.width > 0 && root.icon.height > 0: Image {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+    if root.icon.stroke != "" || root.icon.fill != "": KitIcon {
         width: 24px;
         height: 24px;
-        source: root.icon;
-        colorize: root.accent ? root.theme.on-accent : root.theme.text-secondary;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        glyph: root.icon;
+        ink: root.disabled ? root.recipe.disabled-foreground : root.recipe.foreground;
     }
-
-    states [
-        pressed when touch.pressed: {
-            background: root.accent
-                ? root.theme.accent-pressed
-                : root.gray ? root.theme.border-subtle : root.theme.hover;
-        }
-    ]
 }
 
 export component Keyboard inherits Rectangle {
@@ -174,6 +111,7 @@ export component Keyboard inherits Rectangle {
     // 字母上屏后: 态 1 自动回 0, 态 2 保持. 转换在键盘层做.
     property <int> shift-state: 0;
     property <KitTheme> theme: KitThemeContext.current;
+    property <length> bar-height: KitMetrics.control-height(root.theme, ControlSize.comfortable);
 
     background: root.theme.canvas;
     border-top-left-radius: root.theme.shape.radius-container;
@@ -199,13 +137,13 @@ export component Keyboard inherits Rectangle {
         // 随失焦自动关闭, 不再放显式收起键; "完成"键与点空白仍可收起) =====
         if root.kb-mode == 0 && (root.kb-preedit != "" || root.kb-candidates.length > 0): HorizontalLayout {
             spacing: 8px;
-            height: 40px;
+            height: root.bar-height;
 
             // 预编辑拼音串底衬: 白底圆角, 点击退一步 (发 backspace)
             Rectangle {
                 horizontal-stretch: 0;
                 min-width: 72px;
-                height: 40px;
+                height: root.bar-height;
                 background: root.theme.surface;
                 border-radius: root.theme.shape.radius-control;
 
@@ -242,9 +180,10 @@ export component Keyboard inherits Rectangle {
 
                     for word[i] in root.kb-candidates: KbKey {
                         label: word;
-                        height: 40px;
+                        height: root.bar-height;
                         min-width: 64px;
                         horizontal-stretch: 0; // 候选键按内容定宽, 不拉伸
+                        control-width: ControlWidth.intrinsic;
                         tapped => {
                             root.candidate(i);
                         }
@@ -321,7 +260,7 @@ export component Keyboard inherits Rectangle {
 
                 // 退格 (右端, 参考 iOS 位置); 长按 500ms 后连续删除
                 KbKey {
-                    icon: @image-url("icons/delete.svg");
+                    icon: LucideIcons.delete();
                     gray: true;
                     auto-repeat: true;
                     tapped => {
@@ -421,7 +360,7 @@ export component Keyboard inherits Rectangle {
 
             // num 页补退格 (字母页退格在第三行; 长按连发同 letter 页)
             if root.kb-mode == 2: KbKey {
-                icon: @image-url("icons/delete.svg");
+                icon: LucideIcons.delete();
                 gray: true;
                 auto-repeat: true;
                 tapped => {

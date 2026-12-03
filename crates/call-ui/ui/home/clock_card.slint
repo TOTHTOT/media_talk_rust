@@ -1,7 +1,10 @@
 // 主页左侧时钟卡片: 时钟/日期 + 状态点列表 + 一键开锁
 import {
+    ControlSize,
+    IconGlyph,
     KitCard,
     KitDivider,
+    KitIcon,
     KitMetrics,
     LayoutSpace,
     TypographyRole,
@@ -26,21 +29,21 @@ export component ClockCard inherits KitCard {
     gap: LayoutSpace.none;
 
     // 天气图标表: 顺序必须与 Rust weather.rs 的 ICON_* 常量一一对应
-    property <[image]> weather-icons: [
-        @image-url("../icons/sun.svg"),
-        @image-url("../icons/moon-star.svg"),
-        @image-url("../icons/cloud-sun.svg"),
-        @image-url("../icons/cloud-moon.svg"),
-        @image-url("../icons/cloud.svg"),
-        @image-url("../icons/cloud-drizzle.svg"),
-        @image-url("../icons/cloud-rain.svg"),
-        @image-url("../icons/cloud-rain-wind.svg"),
-        @image-url("../icons/cloud-snow.svg"),
-        @image-url("../icons/cloud-lightning.svg"),
-        @image-url("../icons/cloud-hail.svg"),
-        @image-url("../icons/cloud-fog.svg"),
-        @image-url("../icons/haze.svg"),
-        @image-url("../icons/wind.svg"),
+    property <[IconGlyph]> weather-icons: [
+        LucideIcons.sun(),
+        LucideIcons.moon-star(),
+        LucideIcons.cloud-sun(),
+        LucideIcons.cloud-moon(),
+        LucideIcons.cloud(),
+        LucideIcons.cloud-drizzle(),
+        LucideIcons.cloud-rain(),
+        LucideIcons.cloud-rain-wind(),
+        LucideIcons.cloud-snow(),
+        LucideIcons.cloud-lightning(),
+        LucideIcons.cloud-hail(),
+        LucideIcons.cloud-fog(),
+        LucideIcons.haze(),
+        LucideIcons.wind(),
     ];
 
     VerticalLayout {
@@ -76,14 +79,12 @@ export component ClockCard inherits KitCard {
                 spacing: root.theme.spacing.unit;
                 alignment: start;
 
-                Image {
-                    width: 20px;
-                    height: 20px;
+                KitIcon {
                     // 索引由 Rust 侧保证在表内, 兜底云图标防越界
-                    source: root.weather-icon < root.weather-icons.length
+                    glyph: root.weather-icon < root.weather-icons.length
                         ? root.weather-icons[root.weather-icon]
-                        : @image-url("../icons/cloud.svg");
-                    colorize: root.theme.text-secondary;
+                        : LucideIcons.cloud();
+                    ink: root.theme.text-secondary;
                 }
 
                 Text {
@@ -100,11 +101,9 @@ export component ClockCard inherits KitCard {
                 spacing: root.theme.spacing.unit;
                 alignment: start;
 
-                Image {
-                    width: 20px;
-                    height: 20px;
-                    source: @image-url("../icons/cloud-off.svg");
-                    colorize: root.theme.text-secondary;
+                KitIcon {
+                    glyph: LucideIcons.cloud-off();
+                    ink: root.theme.text-secondary;
                 }
 
                 Text {

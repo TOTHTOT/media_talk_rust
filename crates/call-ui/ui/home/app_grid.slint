@@ -1,30 +1,35 @@
 // 主页右侧 4x2 应用网格
 import { KitThemeContext } from "@kit";
+import { LucideIcons } from "@kit-icons/all.slint";
 import { AppIcon } from "../components.slint";
 
-export component AppGrid inherits GridLayout {
+export component AppGrid inherits VerticalLayout {
     in property <int> unread-messages;
     callback show-toast(string);
     callback open-page(int); // 1=拨号 2=设置 3=监控
 
     spacing: KitThemeContext.current.spacing.unit * 3;
-    Row {
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: KitThemeContext.current.spacing.unit * 3;
+
         AppIcon {
-            icon: @image-url("../icons/phone.svg");
+            icon: LucideIcons.phone();
             tint: #42af64;
             label: @tr("通话");
             clicked => { root.open-page(1); }
         }
 
         AppIcon {
-            icon: @image-url("../icons/video.svg");
+            icon: LucideIcons.video();
             tint: #3a82dc;
             label: @tr("监视");
             clicked => { root.open-page(3); }
         }
 
         AppIcon {
-            icon: @image-url("../icons/mail.svg");
+            icon: LucideIcons.mail();
             tint: #eb9b37;
             label: @tr("消息");
             badge: root.unread-messages;
@@ -32,37 +37,40 @@ export component AppGrid inherits GridLayout {
         }
 
         AppIcon {
-            icon: @image-url("../icons/image.svg");
+            icon: LucideIcons.image();
             tint: #965fdc;
             label: @tr("访客留影");
             clicked => { root.show-toast(@tr("访客留影功能开发中")); }
         }
     }
 
-    Row {
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: KitThemeContext.current.spacing.unit * 3;
+
         AppIcon {
-            icon: @image-url("../icons/shield-check.svg");
+            icon: LucideIcons.shield-check();
             tint: #1eaaa0;
             label: @tr("安防报警");
             clicked => { root.show-toast(@tr("安防报警功能开发中")); }
         }
 
         AppIcon {
-            icon: @image-url("../icons/bell.svg");
+            icon: LucideIcons.bell();
             tint: #e1b937;
             label: @tr("物业通知");
             clicked => { root.show-toast(@tr("物业通知功能开发中")); }
         }
 
         AppIcon {
-            icon: @image-url("../icons/building.svg");
+            icon: LucideIcons.building();
             tint: #5a78c8;
             label: @tr("管理中心");
             clicked => { root.show-toast(@tr("管理中心直通功能开发中")); }
         }
 
         AppIcon {
-            icon: @image-url("../icons/settings.svg");
+            icon: LucideIcons.settings();
             tint: #6e7687;
             label: @tr("设置");
             clicked => { root.open-page(2); }

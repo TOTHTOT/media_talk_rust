@@ -2,9 +2,14 @@
 // 图标: lucide (https://lucide.dev), 编译期内嵌, 白描边风格统一 colorize
 import {
     AlertSeverity,
+    ButtonIntent,
+    ControlWidth,
+    IconGlyph,
     KitAlert,
     KitBadge,
+    KitIcon,
     KitMetrics,
+    KitPressable,
     KitTheme,
     KitThemeContext,
     KitToast,
@@ -59,80 +64,66 @@ export component Dot inherits Rectangle {
     background: root.tint;
 }
 
-// 应用图标卡片: Kit 主题卡片表面 + 彩色圆角底 lucide 图标 + 名称 + 角标
-// 尺寸由外层 GridLayout 格子拉伸决定, 内部元素按格子尺寸缩放
-export component AppIcon inherits Rectangle {
-    property <KitTheme> theme: KitThemeContext.current;
+// 应用图标卡片: KitPressable 承担点击/焦点/无障碍, 内部只组合
+// KitIcon + KitBadge + 主题令牌. 尺寸由外层 GridLayout 格子拉伸决定.
+export component AppIcon inherits KitPressable {
     callback clicked();
-    in property <image> icon;
+    in property <IconGlyph> icon;
     in property <string> label;
     in property <brush> tint;
     in property <int> badge: 0;
 
-    // 自定义卡片按钮: 必须显式声明无障碍角色/名称, Windows UI Automation
-    // (AccessKit) 才能把它暴露成按钮; 否则自动化工具只能靠截图猜坐标.
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    // KitPressable 默认 intrinsic: preferred/max-width 都是 120px; 应用
+    // 图标要填满网格格子, 必须显式 fill, 否则卡片只有 120 宽.
+    control-width: ControlWidth.fill;
+    // KitPressable 默认把 max-height 钉在按钮高度; 应用图标要填满网格
+    // 格子, 这里放开上限, 由外层布局分配高度.
+    max-height: 100000px;
+    intent: ButtonIntent.secondary;
+    corner-radius: root.theme.shape.radius-container;
+    accessible-name: root.label;
+    activated => { root.clicked(); }
 
-    background: root.theme.surface;
-    border-width: root.theme.shape.border-width;
-    border-color: root.theme.border-subtle;
-    border-radius: root.theme.shape.radius-container;
-    clip: true;
-
-    // 悬停/按压反馈 (压在图标盒和文字下面, 只染卡片底色)
-    Rectangle {
-        border-radius: root.theme.shape.radius-container;
-        background: root.theme.text-primary;
-        opacity: touch.pressed ? 0.12 : touch.has-hover ? 0.08 : 0;
-        animate opacity { duration: root.theme.motion.fast; }
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    // 图标盒随格子尺寸缩放, 上限 88px; 注意不能放进 Layout 里:
-    // 盒子尺寸依赖卡片尺寸, 进 Layout 会造成绑定循环, 用绝对定位手动组居中
+    // 图标盒随格子尺寸缩放, 上限 88px; 内容整体居中.
     property <length> box: min(min(88px, root.width * 0.5), root.height * 0.45);
-    property <length> label-h: 28px;
-    property <length> group-h: root.box + root.theme.spacing.unit * 2 + root.label-h;
 
-    Rectangle {
-        x: (parent.width - root.box) / 2;
-        y: (parent.height - root.group-h) / 2;
-        width: root.box;
-        height: root.box;
-        background: root.tint;
-        border-radius: root.box * 0.28;
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        cross-axis-alignment: center;
+        spacing: root.theme.spacing.unit * 2;
 
-        Image {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: root.box * 0.55;
-            height: root.box * 0.55;
-            source: root.icon;
-            colorize: #ffffff;
-            // 装饰图标不单独暴露, 避免无障碍树出现重复节点.
+        Rectangle {
+            width: root.box;
+            height: root.box;
+            background: root.tint;
+            border-radius: root.box * 0.28;
+
+            KitIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: root.box * 0.55;
+                height: root.box * 0.55;
+                glyph: root.icon;
+                ink: #ffffff;
+            }
+        }
+
+        Text {
+            width: 100%;
+            text: root.label;
+            color: root.theme.text-primary;
+            font-family: root.theme.typography.family;
+            font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
+            font-weight: root.theme.typography.weight-medium;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            // 名称由父级 accessible-name 提供, 避免 Text 重复暴露.
             accessible-role: none;
         }
-    }
-
-    Text {
-        y: (parent.height - root.group-h) / 2 + root.box + root.theme.spacing.unit * 2;
-        width: 100%;
-        height: root.label-h;
-        text: root.label;
-        color: root.theme.text-primary;
-        font-family: root.theme.typography.family;
-        font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
-        font-weight: root.theme.typography.weight-medium;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        // 名称由父级 accessible-label 提供, 避免 Text 重复暴露.
-        accessible-role: none;
     }
 
     if root.badge > 0: KitBadge {
