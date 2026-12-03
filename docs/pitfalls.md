@@ -208,7 +208,7 @@ GSocket 也不会释放, 端口于是被永久占住. **`set_state(Null)` 只是
 - 发送回调不再捕获强引用:
   - `Arc<gst::Pipeline>` 用 `Arc::downgrade`;
   - `gst::Pipeline` 用 `gst::glib::WeakRef`.
-  回调触发时 `upgrade()`, 取不到就返回错误.
+    回调触发时 `upgrade()`, 取不到就返回错误.
 - `stop()` 在 `set_state(Null)` 后调用 `pipeline.state(1s)` 等切换完成;
   ICE 路径必须先等 pipeline 到 Null 再 `agent.close()`, 否则
   `nicesink`/`nicesrc` 的流线程可能还在引用 agent.
@@ -370,11 +370,11 @@ buffer 输出, probe 挂它后面计数缩水 ~6 倍, 联调时误判"没收到�
 
 当时"黑屏 + 录像 0 字节"其实是三个问题叠在一起, 对照表:
 
-| 症状 | 元凶 | 修复 |
-|---|---|---|
-| 画面黑屏 | autoaudiosink 拿不到数据卡在 preroll (async=true), 整条管道拖在 PAUSED | sink async=false |
-| 录像 0 字节 (原因之一) | mp4mux 等齐音视频两路才开工, 死音频路把它卡死 | 换 mpegtsmux |
-| 录像 0 字节 (原因之二) | tee 分叉后 h264parse 协商出 avc, mpegtsmux 只收 byte-stream | parse 后 capsfilter 锁 byte-stream |
+| 症状                   | 元凶                                                                   | 修复                               |
+| ---------------------- | ---------------------------------------------------------------------- | ---------------------------------- |
+| 画面黑屏               | autoaudiosink 拿不到数据卡在 preroll (async=true), 整条管道拖在 PAUSED | sink async=false                   |
+| 录像 0 字节 (原因之一) | mp4mux 等齐音视频两路才开工, 死音频路把它卡死                          | 换 mpegtsmux                       |
+| 录像 0 字节 (原因之二) | tee 分叉后 h264parse 协商出 avc, mpegtsmux 只收 byte-stream            | parse 后 capsfilter 锁 byte-stream |
 
 只修其中一处都不够: 只修 async 录像还是被 mp4mux/格式卡成 0 字节;
 只换 mpegtsmux 管道还是被 autoaudiosink 拖住黑屏. 三处都修才同时解决.
@@ -408,7 +408,7 @@ pad 下视频照常写 600KB+). 音频仍转 opus (TS 不认 G.711). 输出文�
 
 **现象**: 换成 mpegtsmux 后录像依然 0 字节.
 
-**根因**: gst-launch 二分定位 —  tee 播放分支末尾的 sink
+**根因**: gst-launch 二分定位 — tee 播放分支末尾的 sink
 (autoaudiosink/fakesink) 收不到数据时, 默认 `async=true` 让它永远卡在
 preroll, 整条管线拖在 PAUSED, mpegtsmux 的 src 推不下去. 反直觉的点:
 死的是音频播放分支, 饿死的是视频录像.
@@ -513,6 +513,9 @@ latch 未过期可能仍不通, 稍候重拨自愈; 反复 0 包时先看日志�
 对称 RTP socket 和统计能力, 再验证同步精度与额外延迟. 单纯增加一个
 `audio_tap` 回调并不能解决问题; 若坚持自定义调度, 必须同时取得两路样本
 的 PTS 并统一安排播放. README 已知问题第 12 项在此项完成前保持未勾选.
+
+完整机制 (`render_time` 推导、各 sink 的 sync 现状、rtpbin 接线与前提)
+见 [av-sync.md](av-sync.md).
 
 ## SIP + ICE 互通 (2026-11)
 

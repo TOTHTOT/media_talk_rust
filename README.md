@@ -106,14 +106,14 @@ docker build --network host -f Dockerfile.rk3566 -t media_talk_rust:rk3566 .
 
 #### 3.2 镜像里做了什么
 
-| 阶段 | 内容 |
-| --- | --- |
-| 基础镜像 | `arm64v8/ubuntu:20.04`, 提供 glibc 2.31 |
-| apt 源 | 换成清华 `ubuntu-ports`(arm64 的包在 ports 仓库), 先 `http:` 装好 `ca-certificates` 再走 https |
+| 阶段     | 内容                                                                                                                                                                                                                                                           |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 基础镜像 | `arm64v8/ubuntu:20.04`, 提供 glibc 2.31                                                                                                                                                                                                                        |
+| apt 源   | 换成清华 `ubuntu-ports`(arm64 的包在 ports 仓库), 先 `http:` 装好 `ca-certificates` 再走 https                                                                                                                                                                 |
 | 构建依赖 | `build-essential` `curl` `git` `pkg-config`、GStreamer dev(`libgstreamer1.0-dev` + `plugins-base`)、`libasound2-dev`、`libfontconfig-dev`、`libgbm-dev`、`libinput-dev`、`libxkbcommon-dev`、`libudev-dev`、`librime-dev` + `librime-data-luna-pinyin`(输入法) |
-| Rust | rustup 走 rsproxy 镜像, 默认 toolchain 即 `stable-aarch64-unknown-linux-gnu`; crates.io 换 rsproxy sparse 源 |
-| 编译 | `cargo build --release -p media_talk_rust --features hw-decode,kms` |
-| 产物位置 | 镜像内 `/media_talk_rust` |
+| Rust     | rustup 走 rsproxy 镜像, 默认 toolchain 即 `stable-aarch64-unknown-linux-gnu`; crates.io 换 rsproxy sparse 源                                                                                                                                                   |
+| 编译     | `cargo build --release -p media_talk_rust --features hw-decode,kms`                                                                                                                                                                                            |
+| 产物位置 | 镜像内 `/media_talk_rust`                                                                                                                                                                                                                                      |
 
 `kms` 特性 = Slint 的 `backend-linuxkms-noseat` + 软件渲染: 板子 (Armbian
 无桌面) 上 `gui` 子命令直接画到 DRM/KMS, 不依赖 X11/Wayland。用 `noseat`
@@ -306,11 +306,11 @@ media_talk_rust serve --rtsp-url "rtsp://..." --audio-out hw:0,0
   SPS/PPS,WebSocket 推流。
 - **视频处理链路** — `rtp_send`（SIP 发送前）、`rtp_recv`（SIP 接收 tap 分支）、
   `ingest`（RTSP 拉流 tap 分支）三处均使用 `videoconvert + videoscale +
-  capsfilter`，但目的不同、不构成重复：`rtp_send` 在编码前统一 I420 方像素
-  + 限宽防门口机黑屏；`rtp_recv`/`ingest` 在解码后转 RGBA + 限宽省 Slint
-  纹理上传带宽。三路数据流不同（GST Па/BGR 域 vs 编码域），GStreamer 元件链
-  各司其职。限宽时必须同步锁 `pixel-aspect-ratio=1/1`，否则 videoscale
-  只压宽度导致画面变形（踩坑记录见 `docs/pitfalls.md`）。
+capsfilter`，但目的不同、不构成重复：`rtp_send` 在编码前统一 I420 方像素
+  - 限宽防门口机黑屏；`rtp_recv`/`ingest` 在解码后转 RGBA + 限宽省 Slint
+    纹理上传带宽。三路数据流不同（GST Па/BGR 域 vs 编码域），GStreamer 元件链
+    各司其职。限宽时必须同步锁 `pixel-aspect-ratio=1/1`，否则 videoscale
+    只压宽度导致画面变形（踩坑记录见 `docs/pitfalls.md`）。
 
 ## OpenSpec 工作流
 
@@ -342,43 +342,44 @@ file dist/media_talk_rust   # ARM aarch64
 ## 已知问题
 
 1. [x] **RTSP Digest 鉴权** — 已实现 (7.8.1)。`RtspConfig::with_credentials(u,p)`
-   传入凭据;`send_method` 收到 401 + `WWW-Authenticate: Digest ...` 时按
-   RFC 7616 计算 `HA1/HA2/response` 自动重发原请求,覆盖 qop=auth 与无 qop
-   两种形态。
+       传入凭据;`send_method` 收到 401 + `WWW-Authenticate: Digest ...` 时按
+       RFC 7616 计算 `HA1/HA2/response` 自动重发原请求,覆盖 qop=auth 与无 qop
+       两种形态。
 2. [ ] **暂停** — 当前实现 `OPTIONS / DESCRIBE / SETUP / PLAY / TEARDOWN`,
-   仍未实现 `PAUSE`。
+       仍未实现 `PAUSE`。
 3. [x] **音频** — 板端扬声器支持 G.711/AAC; 网页播放已改走 WebRTC/Opus,
-   浏览器可接收音频。旧 fMP4 音轨不再是当前播放路径。
+       浏览器可接收音频。旧 fMP4 音轨不再是当前播放路径。
 4. [x] **重连** — `gst` 路径下 bus ERROR/EOS 触发指数退避整管线重建 (1s→30s,
-   默认无限); 旧自研 `play_loop` 已随 T018 退役删除。
+       默认无限); 旧自研 `play_loop` 已随 T018 退役删除。
 5. [ ] **MPP FFI** — dev 主机上是 decoder stub; `mpp-bindgen` 目前也只打印
-   stub 提示,尚未真正生成板端 FFI 绑定。
+       stub 提示,尚未真正生成板端 FFI 绑定。
 6. [x] **H.265** — 当前 WebRTC 链路已支持 `rtph265depay + h265parse`,
-   本地 tap 解码使用 `avdec_h265`; 旧 fMP4 复用器不再是当前播放路径。
+       本地 tap 解码使用 `avdec_h265`; 旧 fMP4 复用器不再是当前播放路径。
 7. [ ] **WebRTC / metrics / `/api/sessions` 鉴权**
    - [x] WebRTC — 已由 `webrtcsink` 和浏览器 WebRTC 客户端实现。
    - [ ] metrics 与 `/api/sessions` 鉴权 — 仍未实现。
 8. [ ] **电话拨打一段时间会自动挂断** — 尚未确认修复,需要按实际通话日志定位。
 9. [x] **拨打时本端无画面和声音** — 已通过共享 GSocket 实现对称 RTP
-   (commit `e7f87f9`),保证 SDP 声明端口、发包源端口和监听端口一致;
-   `ipcam-sip/tests/self_call.rs` 覆盖双向音视频接收。
+       (commit `e7f87f9`),保证 SDP 声明端口、发包源端口和监听端口一致;
+       `ipcam-sip/tests/self_call.rs` 覆盖双向音视频接收。
 10. [x] **分析 commit `e7f87f9`** — 根因、互通条件与实现已记录在
-    `docs/pitfalls.md` 的“对称 RTP: udpsrc/udpsink 必须共享 socket”。
+        `docs/pitfalls.md` 的“对称 RTP: udpsrc/udpsink 必须共享 socket”。
 11. [x] **UI 框架与 GUI 启动参数整合** — `call-ui/src/sip_settings.rs`
-    的 `resolve` 已实现 CLI 参数优先,缺省读取 kv 配置,再回退内置默认值。
+        的 `resolve` 已实现 CLI 参数优先,缺省读取 kv 配置,再回退内置默认值。
 12. [ ] **通话接收端音画同步** — `rtp_recv` 的视频/音频两路仍各自独立,
-    没有引入 `rtpbin` 的 jitter buffer / PTS 对齐机制; 网络抖动时可能出现
-    音画错位。发送侧 `udpsink sync=true` 按 PTS 限速,录像可保证 TS 流内
-    PTS 正确。
+        没有引入 `rtpbin` 的 jitter buffer / PTS 对齐机制; 网络抖动时可能出现
+        音画错位。发送侧 `udpsink sync=true` 按 PTS 限速,录像可保证 TS 流内
+        PTS 正确。机制与各 sink 的 sync 现状见 `docs/av-sync.md`。
 13. [ ] **ICE 与 Linphone 互通** — 桌面音频已通,PBX 要 SDP 透传必须关
-    `[recording]`; 视频 BUNDLE/双 agent 和手机 component 2/NAT 仍待解决,
-    见 `docs/pitfalls.md` 的“SIP + ICE 互通”。
+        `[recording]`; 视频 BUNDLE/双 agent 和手机 component 2/NAT 仍待解决,
+        见 `docs/pitfalls.md` 的“SIP + ICE 互通”。
 14. [ ] **component 2 与 RTCP 命令解析** — `ipcam-ice` 底层已有 components
-    参数,但 GUI 通话仍只用 component 1,RTCP component 2 建链及 RTCP 命令
-    解析尚未实现。
+        参数,但 GUI 通话仍只用 component 1,RTCP component 2 建链及 RTCP 命令
+        解析尚未实现。
 15. [ ] call-ui下的源码文件有些可以整理到 misc 模块下
-16. [ ] 通讯录列表头像没居中, 而且按钮没生效, 拨号界面参考280m
+16. [x] 通讯录列表头像没居中, 而且按钮没生效, 拨号界面参考280m, 添加联系人的输入框宽度会随着内容边长（0.3.1 已修复输入框宽度、联系人行按钮和头像居中；拨号界面布局继续按 280m 方向调整）
 17. [ ] 警告提示有bug 目前是全屏, 考虑直接复用toast
+
 ## 代码索引 (repowise)
 
 本仓库用 [repowise](https://github.com/repowise-dev/repowise) 建代码索引:
