@@ -1,18 +1,20 @@
 // 设置页 ICE 通话卡: sigserver/房间/STUN 设置 + 呼叫/挂断 + 状态行.
 import {
     ButtonIntent,
-    KitCard,
-    KitCardBody,
     KitCardHeader,
     KitMetrics,
+    KitSurface,
+    KitTextField,
+    KitTheme,
+    KitThemeContext,
     LayoutSpace,
     TypographyRole,
 } from "@kit";
 import { LucideIcons } from "@kit-icons/all.slint";
 import { IconTextButton } from "../components/icon_text_button.slint";
-import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
 
-export component IceSettingsCard inherits KitCard {
+export component IceSettingsCard inherits Rectangle {
+    property <KitTheme> theme: KitThemeContext.current;
     callback ice-call();
     callback ice-hangup();
     // 三个文本项写 kv (下次呼叫生效), 照 general_card 的 set-city 模式
@@ -27,67 +29,83 @@ export component IceSettingsCard inherits KitCard {
     in property <string> status-text: "";
     in property <string> stats-text: "";
     // 聚焦字段在卡片内的 y 偏移 (相对卡片根), 设置页抬升门控用;
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
     in-out property <length> focus-offset-y: 0px;
     // 聚焦通知: true = 某字段获得焦点 (携带卡片内偏移), false = 失焦
     callback kb-field-focused(bool);
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
 
     // 呼叫进行中: 状态文案是 ice.rs post_status 的直出字面量, 这里按
     // 三个建立中/通话中的状态推导 (错误文案与空闲都回可呼叫)
     property <bool> calling: root.status-text == "收集中"
         || root.status-text == "连接中" || root.status-text == "已连接";
 
-    inset: LayoutSpace.roomy;
-    gap: LayoutSpace.regular;
+    background: transparent;
 
-    KitCardHeader {
-        title: @tr("ICE 通话");
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
     }
 
-    KitCardBody {
+    VerticalLayout {
+        width: 100%;
+        padding: root.theme.spacing.unit * 5;
+        spacing: root.theme.spacing.unit * 3;
+
+        KitCardHeader {
+            title: @tr("ICE 通话");
+        }
+
+        VerticalLayout {
+            width: 100%;
+            spacing: root.theme.spacing.unit * 3;
         // 信令服务器: 留空用默认 ws://127.0.0.1:9000. 输入即提交
-        f1 := KbTextField {
+        f1 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("信令服务器");
-            supporting-text: @tr("ws://Mac的局域网IP:9000");
+            description: @tr("ws://Mac的局域网IP:9000");
             text <=> root.sigserver;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-sigserver(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f1.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f1.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // 房间名: 两人填同一个
-        f2 := KbTextField {
+        f2 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("房间名");
-            supporting-text: @tr("两人填同一个房间名");
+            description: @tr("两人填同一个房间名");
             text <=> root.room;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-room(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f2.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f2.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // STUN URI: 显式留空 = 仅 host 候选 (局域网调试)
-        f3 := KbTextField {
+        f3 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: "STUN";
-            supporting-text: @tr("留空仅 host 候选");
+            description: @tr("留空仅 host 候选");
             text <=> root.stun;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-stun(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f3.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f3.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
@@ -127,6 +145,7 @@ export component IceSettingsCard inherits KitCard {
             font-family: root.theme.typography.family;
             font-size: KitMetrics.font-size(root.theme, TypographyRole.caption);
             wrap: word-wrap;
+        }
         }
     }
 }

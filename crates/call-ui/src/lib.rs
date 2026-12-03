@@ -23,18 +23,10 @@ mod wiring;
 use anyhow::Context as _;
 pub use app::Phase;
 pub use session::{GuiSipConfig, GuiSipOverrides};
+use slint::ComponentHandle as _;
+use slint::platform::{Key, WindowEvent};
 use std::rc::Rc;
 use tracing::info;
-
-/// 屏幕键盘退格: Slint 字符串没有 substring/char-at, 由 Rust 删除最后一个
-/// Unicode 标量. 每个窗口注册一次, 所有 KbTextField 共用.
-fn install_keyboard_trim(ui: &MainWindow) {
-    ui.global::<KeyboardCtx>().on_trim_last(|text| {
-        let mut text = text.to_string();
-        text.pop();
-        text.into()
-    });
-}
 
 /// 启动通话 GUI: 主线程跑 slint 事件循环, SIP worker 在后台线程.
 /// 窗口关闭后命令通道断开, worker 收到后 client.stop() 优雅退出.
@@ -56,7 +48,6 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     // Kit 服务必须在窗口显示前安装 (弹层定位/选择/焦点/主题全局)
     slint_kit::install(&ui);
-    install_keyboard_trim(&ui);
     let _clock_timer = props::start_clock_timer(&ui); // 保活到 ui.run() 返回
 
     let app: bridge::SharedApp =
@@ -76,8 +67,8 @@ pub fn run(over: GuiSipOverrides) -> anyhow::Result<()> {
     let handle = bridge::UiHandle::new(ui.as_weak(), app.clone());
     let weather_timer = setup_weather(&ui, &store, handle.clone());
 
-    // 屏幕键盘控制器: 回调驱动引擎, 输出经 kb_flush 回写 kb-* 属性, 由聚焦的
-    // KbTextField 监听 commit-seq 拍振上屏 (属性表见 ui/main.slint)
+    // 屏幕键盘控制器: 回调驱动引擎, 输出经 kb_flush 派发原生按键事件,
+    // 由当前聚焦的 KitTextField 原生编辑器消费.
     let kb = std::rc::Rc::new(std::cell::RefCell::new(keyboard::KeyboardController::new()));
     // 中文引擎仅 linux 可用 (Task 4 接 librime); 不可用时隐藏中文模式键并回退英文
     let zh_available = kb.borrow().zh_available();
@@ -197,6 +188,10 @@ fn setup_sip_ui(ui: &MainWindow, cfg: &GuiSipConfig) {
 
 /// 屏幕键盘回调 → 控制器 → 输出立即同步回写属性; 回调本身跑在事件循环
 /// 线程, 直接 Weak::upgrade 设置即可, 无需 invoke_from_event_loop 再排队.
+///
+/// 注意: 必须在 `kb_flush` 派发原生按键之前释放 `RefCell` 借用. 原生
+/// 编辑器处理按键时可能触发 focus 变化, 回到 `on_kb_any_field_focused`
+/// 再次 borrow 控制器; 持有借用时派发会直接 panic.
 fn wire_keyboard_callbacks(
     ui: &MainWindow,
     kb: &Rc<std::cell::RefCell<keyboard::KeyboardController>>,
@@ -204,44 +199,34 @@ fn wire_keyboard_callbacks(
     {
         let (kb, weak) = (kb.clone(), ui.as_weak());
         ui.on_kb_key_tapped(move |k| {
-            let mut c = kb.borrow_mut();
-            c.key_tapped(k.as_str());
-            kb_flush(&weak, &mut c);
+            kb_apply(&kb, &weak, |c| c.key_tapped(k.as_str()));
         });
     }
     {
         let (kb, weak) = (kb.clone(), ui.as_weak());
         ui.on_kb_backspace(move || {
-            let mut c = kb.borrow_mut();
-            c.backspace_tapped();
-            kb_flush(&weak, &mut c);
+            kb_apply(&kb, &weak, |c| c.backspace_tapped());
         });
     }
     {
         let (kb, weak) = (kb.clone(), ui.as_weak());
         ui.on_kb_space(move || {
-            let mut c = kb.borrow_mut();
-            c.space_tapped();
-            kb_flush(&weak, &mut c);
+            kb_apply(&kb, &weak, |c| c.space_tapped());
         });
     }
     {
         let (kb, weak) = (kb.clone(), ui.as_weak());
         ui.on_kb_candidate(move |i| {
-            let mut c = kb.borrow_mut();
-            c.candidate_tapped(i);
-            kb_flush(&weak, &mut c);
+            kb_apply(&kb, &weak, |c| c.candidate_tapped(i));
         });
     }
     {
         let (kb, weak) = (kb.clone(), ui.as_weak());
         ui.on_kb_set_mode(move |m| {
-            let mut c = kb.borrow_mut();
-            c.mode_tapped(m);
             if let Some(ui) = weak.upgrade() {
                 ui.set_kb_mode(m);
             }
-            kb_flush(&weak, &mut c);
+            kb_apply(&kb, &weak, |c| c.mode_tapped(m));
         });
     }
     {
@@ -254,21 +239,47 @@ fn wire_keyboard_callbacks(
     }
 }
 
-/// 键盘输出回写: 取走控制器 pending 输出并刷新 kb-* 属性; 仅当真的上屏
-/// (有提交文本或请求删框) 时才拍振 kb-commit-seq, 避免模式切换等空输出
-/// 触发聚焦输入框的 edited
-fn kb_flush(weak: &slint::Weak<MainWindow>, kb: &mut keyboard::KeyboardController) {
-    let Some(out) = kb.take_output() else { return };
-    if let Some(ui) = weak.upgrade() {
-        let candidates: Vec<slint::SharedString> = out.candidates.iter().map(Into::into).collect();
-        ui.set_kb_preedit(out.preedit.as_str().into());
-        ui.set_kb_candidates(slint::ModelRc::new(slint::VecModel::from(candidates)));
-        ui.set_kb_commit_text(out.commits.join("").into());
-        ui.set_kb_delete_field(out.delete_field);
-        if out.delete_field || !out.commits.is_empty() {
-            ui.set_kb_commit_seq(ui.get_kb_commit_seq() + 1);
+/// 在短借用内执行控制器操作并取走输出, 借用释放后再派发按键事件.
+fn kb_apply(
+    kb: &Rc<std::cell::RefCell<keyboard::KeyboardController>>,
+    weak: &slint::Weak<MainWindow>,
+    f: impl FnOnce(&mut keyboard::KeyboardController),
+) {
+    let out = {
+        let mut c = kb.borrow_mut();
+        f(&mut c);
+        c.take_output()
+    };
+    if let Some(out) = out {
+        kb_flush(weak, out);
+    }
+}
+
+/// 键盘输出回写: 刷新预编辑/候选, 并把提交文字和退格作为原生按键事件
+/// 派发给当前聚焦的原生 TextInput. 输入框统一为 KitTextField, 由原生
+/// 编辑器消费按键; 不再写 kb-commit-* 属性.
+fn kb_flush(weak: &slint::Weak<MainWindow>, out: keyboard::EngineOutput) {
+    let Some(ui) = weak.upgrade() else { return };
+    let candidates: Vec<slint::SharedString> = out.candidates.iter().map(Into::into).collect();
+    ui.set_kb_preedit(out.preedit.as_str().into());
+    ui.set_kb_candidates(slint::ModelRc::new(slint::VecModel::from(candidates)));
+
+    if out.delete_field {
+        dispatch_key(&ui, Key::Backspace.into());
+    }
+    for commit in out.commits {
+        if !commit.is_empty() {
+            dispatch_key(&ui, commit.into());
         }
     }
+}
+
+/// 把一次文本/退格按键派发给窗口当前焦点. 与 Kit 的
+/// `KitFieldService.edit-selection` 使用同一条原生编辑路径.
+fn dispatch_key(ui: &MainWindow, text: slint::SharedString) {
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
 }
 
 /// 临时冒烟入口: 开窗验证 slint 编译和显示, 不接 SIP (正式入口是 run).
@@ -283,7 +294,6 @@ fn kb_flush(weak: &slint::Weak<MainWindow>, kb: &mut keyboard::KeyboardControlle
 pub fn smoke() -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     slint_kit::install(&ui);
-    install_keyboard_trim(&ui);
     let weak = ui.as_weak();
     ui.on_dial(move |number| {
         // 回调触发时窗口必然存活; 万一已销毁则忽略本次拨号

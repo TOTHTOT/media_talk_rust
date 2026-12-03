@@ -1,5 +1,5 @@
 // 主窗口: 组装各页面/状态栏/覆盖层, 持有跨页面共享状态 (toast/page)
-// 组件集: Slint Kit (统一主题/组件); 文本输入例外见 kb_text_field.slint.
+// 组件集: Slint Kit (统一主题/组件); 文本输入统一用 KitTextField.
 // phase: 0=Idle 1=Outgoing 2=Incoming 3=InCall (与 app.rs Phase 一一对应)
 // Idle 下再分子页面 page: 0=主页 1=拨号 2=设置 3=监控 (纯 UI 状态, 不进状态机)
 import { KitAppShell, KitThemeContext, KitThemes } from "@kit";
@@ -16,9 +16,8 @@ import { OutgoingCallOverlay } from "components/outgoing_call.slint";
 import { IncomingCallOverlay } from "components/incoming_call.slint";
 import { StatusBar } from "status_bar.slint";
 import { Keyboard } from "keyboard.slint";
-import { KeyboardCtx } from "kb_text_field.slint";
-// Rust 侧实现 KbTextField 的退格 trim-last 回调
-export { KeyboardCtx } from "kb_text_field.slint";
+import { KeyboardCtx } from "keyboard_ctx.slint";
+export { KeyboardCtx } from "keyboard_ctx.slint";
 import { HomePage } from "home_page.slint";
 import { DialPage } from "dial_page.slint";
 import { SettingsPage } from "settings_page.slint";
@@ -161,17 +160,13 @@ export component MainWindow inherits Window {
     // detail 可选 (空串 = 无), 用于系统错误原文或后端指定提示
     callback notify(level: int, kind: int, detail: string);
 
-    // 屏幕键盘属性表 (实施计划 Task 2; Rust 侧 KeyboardController 装配回写,
-    // 聚焦的 KbTextField 监听 kb-commit-seq 拍振完成上屏)
+    // 屏幕键盘属性表 (Rust 侧 KeyboardController 装配回写; 上屏由
+    // kb_flush 派发原生按键事件, 不再有 kb-commit-* 拍振)
     in property <bool> kb-visible: false;
     in property <int> kb-mode: 0; // 0=zh 1=en 2=num
     in property <bool> kb-zh-available: false;
     in property <string> kb-preedit: "";
     in property <[string]> kb-candidates: [];
-    // 上屏拍振: 每次上屏 seq +1, text 为追加文本; delete-field=true 时删输入框末字符
-    in property <int> kb-commit-seq: 0;
-    in property <string> kb-commit-text: "";
-    in property <bool> kb-delete-field: false;
     callback kb-key-tapped(string);
     callback kb-backspace();
     callback kb-candidate(int);
@@ -204,10 +199,6 @@ export component MainWindow inherits Window {
             fs.focus();
         }
     }
-    changed kb-commit-seq => { KeyboardCtx.commit-seq = root.kb-commit-seq; }
-    changed kb-commit-text => { KeyboardCtx.commit-text = root.kb-commit-text; }
-    changed kb-delete-field => { KeyboardCtx.delete-field = root.kb-delete-field; }
-
     property <string> displayed-error <=> root.error-text;
 
     error-timer := Timer {

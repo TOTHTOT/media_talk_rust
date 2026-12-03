@@ -1,23 +1,26 @@
 // 设置页通用卡: 语言、亮度、休眠时间、天气.
-// 视觉统一走 Slint Kit; 文本字段是唯一例外, 继续用 KbTextField 接屏幕键盘.
+// 视觉统一走 Slint Kit; 文本字段统一用 KitTextField 接屏幕键盘.
 import {
     KitButton,
-    KitCard,
-    KitCardBody,
     KitDivider,
     KitFieldLabel,
     KitMetrics,
     KitSelect,
     KitSlider,
+    KitSurface,
+    KitTextField,
+    KitTheme,
     KitThemeContext,
+    LayoutSpace,
     OptionRow,
     Ownership,
     SelectionRef,
     TypographyRole,
 } from "@kit";
-import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
-
-export component GeneralSettingsCard inherits KitCard {
+export component GeneralSettingsCard inherits Rectangle {
+    // KitCard 的内容布局用 height = preferred-height; 和 KitTextField 的
+    // 高度度量组合会递归. 改用 KitSurface 背景 + 普通 VerticalLayout.
+    property <KitTheme> theme: KitThemeContext.current;
     callback set-language(string); // "zh" | "en"
     // 天气城市: 回车/失焦提交, 留空 = IP 自动定位. in-out: 输入框
     // 可编辑, 初始值由 Rust 启动时从 kv 读入
@@ -37,11 +40,11 @@ export component GeneralSettingsCard inherits KitCard {
     in-out property <int> sleep-timeout-index: 2;
     callback set-sleep-timeout-index(int);
     // 聚焦字段在卡片内的 y 偏移 (相对卡片根), 设置页抬升门控用;
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
     in-out property <length> focus-offset-y: 0px;
     // 聚焦通知: true = 某字段获得焦点 (携带卡片内偏移), false = 失焦
     callback kb-field-focused(bool);
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
     callback set-brightness(float);
 
     // KitSelect 用 token 保留现有下标语义, Rust 侧秒值映射不变.
@@ -64,7 +67,22 @@ export component GeneralSettingsCard inherits KitCard {
         root.brightness-text = round(root.brightness) + "";
     }
 
-    KitCardBody {
+    background: transparent;
+
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
+    }
+
+    VerticalLayout {
+        width: 100%;
+        padding: root.theme.spacing.unit * 5;
+        spacing: root.theme.spacing.unit * 3;
         // 语言切换: 立即生效 (bundled translations), 重启后回系统 locale
         HorizontalLayout {
             spacing: 12px;
@@ -148,40 +166,40 @@ export component GeneralSettingsCard inherits KitCard {
         KitDivider { }
 
         // 天气城市: 留空走 IP 自动定位. 输入即提交 (不依赖回车),
-        // 退出设置页时输入框的值必然已生效. 聚焦弹屏幕键盘 (KbTextField)
-        f1 := KbTextField {
+        // 退出设置页时输入框的值必然已生效. 聚焦弹屏幕键盘 (KitTextField)
+        f1 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("城市");
-            supporting-text: root.resolved-city == ""
+            description: root.resolved-city == ""
                 ? @tr("留空自动定位")
                 : @tr("当前: {}", root.resolved-city);
             text <=> root.city;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(city) => { root.set-city(city); }
-            focus-changed(focused) => {
-                if focused {
+            changed has-focus => {
+                if self.has-focus {
                     root.focus-offset-y = f1.absolute-position.y - root.absolute-position.y;
                 }
-                root.kb-field-focused(focused);
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // 和风 key: 密码样式遮蔽, 留空回退免 key 的 Open-Meteo. 同上, 输入即提交
-        f2 := KbTextField {
+        f2 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("和风 Key");
-            supporting-text: @tr("留空使用 Open-Meteo");
+            description: @tr("留空使用 Open-Meteo");
             input-type: password;
             text <=> root.weather-key;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(key) => { root.set-weather-key(key); }
-            focus-changed(focused) => {
-                if focused {
+            changed has-focus => {
+                if self.has-focus {
                     root.focus-offset-y = f2.absolute-position.y - root.absolute-position.y;
                 }
-                root.kb-field-focused(focused);
+                root.kb-field-focused(self.has-focus);
             }
         }
     }

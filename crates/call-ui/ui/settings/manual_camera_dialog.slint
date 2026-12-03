@@ -1,6 +1,5 @@
 // 手动添加摄像头 body: 标题/关闭由 KitDialog 提供, footer 用 CameraDialogFooter 等宽.
-import { DialogAction, KitScrollArea, KitThemeContext } from "@kit";
-import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
+import { DialogAction, KitScrollArea, KitTextField, KitThemeContext } from "@kit";
 import { CameraDialogFooter } from "camera_dialog_footer.slint";
 
 export component ManualCameraDialog inherits VerticalLayout {
@@ -33,50 +32,50 @@ export component ManualCameraDialog inherits VerticalLayout {
             VerticalLayout {
                 spacing: KitThemeContext.current.spacing.unit * 3;
 
-                KbTextField {
+                KitTextField {
+                    clearable: true;
+                    width: 100%;
+                    min-width: 0;
                     label: @tr("名称");
                     text <=> root.name-text;
-                    commit-seq: KeyboardCtx.commit-seq;
-                    commit-text: KeyboardCtx.commit-text;
-                    delete-field: KeyboardCtx.delete-field;
-                    focus-changed(f) => {
-                        root.field-focused(f, self.absolute-position.y + self.height);
+                    changed has-focus => {
+                        root.field-focused(self.has-focus, self.absolute-position.y + self.height);
                     }
                 }
 
-                KbTextField {
+                KitTextField {
+                    clearable: true;
+                    width: 100%;
+                    min-width: 0;
                     label: "RTSP URL";
                     text <=> root.uri-text;
-                    commit-seq: KeyboardCtx.commit-seq;
-                    commit-text: KeyboardCtx.commit-text;
-                    delete-field: KeyboardCtx.delete-field;
-                    focus-changed(f) => {
-                        root.field-focused(f, self.absolute-position.y + self.height);
+                    changed has-focus => {
+                        root.field-focused(self.has-focus, self.absolute-position.y + self.height);
                     }
                 }
 
-                KbTextField {
+                KitTextField {
+                    clearable: true;
+                    width: 100%;
+                    min-width: 0;
                     label: @tr("用户名");
-                    supporting-text: @tr("留空使用默认 admin");
+                    description: @tr("留空使用默认 admin");
                     text <=> root.user-text;
-                    commit-seq: KeyboardCtx.commit-seq;
-                    commit-text: KeyboardCtx.commit-text;
-                    delete-field: KeyboardCtx.delete-field;
-                    focus-changed(f) => {
-                        root.field-focused(f, self.absolute-position.y + self.height);
+                    changed has-focus => {
+                        root.field-focused(self.has-focus, self.absolute-position.y + self.height);
                     }
                 }
 
-                KbTextField {
+                KitTextField {
+                    clearable: true;
+                    width: 100%;
+                    min-width: 0;
                     label: @tr("密码");
-                    supporting-text: @tr("留空使用默认 123456");
+                    description: @tr("留空使用默认 123456");
                     input-type: password;
                     text <=> root.pass-text;
-                    commit-seq: KeyboardCtx.commit-seq;
-                    commit-text: KeyboardCtx.commit-text;
-                    delete-field: KeyboardCtx.delete-field;
-                    focus-changed(f) => {
-                        root.field-focused(f, self.absolute-position.y + self.height);
+                    changed has-focus => {
+                        root.field-focused(self.has-focus, self.absolute-position.y + self.height);
                     }
                 }
             }

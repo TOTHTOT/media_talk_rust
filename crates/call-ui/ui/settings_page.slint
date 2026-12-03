@@ -4,7 +4,7 @@ import {
     KitScrollArea,
     KitThemeContext,
 } from "@kit";
-import { KeyboardCtx } from "kb_text_field.slint";
+import { KeyboardCtx } from "keyboard_ctx.slint";
 import { CameraEntry, DiscoveredEntry, ProfileEntry } from "components.slint";
 import { PageHeader } from "components/page_header.slint";
 import { GeneralSettingsCard } from "settings/general_card.slint";
@@ -12,6 +12,7 @@ import { CamerasCard } from "settings/cameras_card.slint";
 import { CameraDialogs } from "settings/camera_dialogs.slint";
 import { IceSettingsCard } from "settings/ice_card.slint";
 import { SipSettingsCard } from "settings/sip_card.slint";
+import { SipMediaCard } from "settings/sip_media_card.slint";
 
 export component SettingsPage inherits Rectangle {
     in property <[CameraEntry]> cameras: [];
@@ -96,7 +97,7 @@ export component SettingsPage inherits Rectangle {
     callback fetch-camera-profiles(string, string, string);
     callback save-discovered-camera(string, string, string, string, string);
     callback show-toast(string);
-    // 屏幕键盘聚焦登记透传 (KbTextField → 根部 → Rust)
+    // 屏幕键盘聚焦登记透传 (KitTextField → 根部 → Rust)
 
     background: KitThemeContext.current.canvas;
 
@@ -206,11 +207,6 @@ export component SettingsPage inherits Rectangle {
                         expires <=> root.sip-expires;
                         stun <=> root.sip-stun;
                         local-ip <=> root.sip-local-ip;
-                        video-src <=> root.sip-video-src;
-                        audio-src <=> root.sip-audio-src;
-                        width-limit <=> root.sip-width-limit;
-                        rtp-audio <=> root.sip-rtp-audio;
-                        rtp-video <=> root.sip-rtp-video;
                         ice-enabled <=> root.sip-ice-enabled;
                         set-server(v) => { root.set-sip-server(v); }
                         set-username(v) => { root.set-sip-username(v); }
@@ -218,17 +214,38 @@ export component SettingsPage inherits Rectangle {
                         set-expires(v) => { root.set-sip-expires(v); }
                         set-stun(v) => { root.set-sip-stun(v); }
                         set-local-ip(v) => { root.set-sip-local-ip(v); }
-                        set-video-src(v) => { root.set-sip-video-src(v); }
-                        set-audio-src(v) => { root.set-sip-audio-src(v); }
-                        set-max-width(v) => { root.set-sip-max-width(v); }
-                        set-rtp-audio(v) => { root.set-sip-rtp-audio(v); }
-                        set-rtp-video(v) => { root.set-sip-rtp-video(v); }
                         set-ice(v) => { root.set-sip-ice(v); }
                         apply-identity => { root.apply-sip-identity(); }
 
                         kb-field-focused(f) => {
                             if f {
                                 root.focused-page-y = sv.y + hl_sip.y + sip_card.focus-offset-y;
+                                root.update-lift();
+                            }
+                        }
+                    }
+                }
+
+                // SIP 媒体/高级卡: 从 SIP 卡拆出, 避免单卡字段过多.
+                hl_sip_media := HorizontalLayout {
+                    alignment: center;
+
+                    sip_media_card := SipMediaCard {
+                        width: root.card-width;
+                        video-src <=> root.sip-video-src;
+                        audio-src <=> root.sip-audio-src;
+                        width-limit <=> root.sip-width-limit;
+                        rtp-audio <=> root.sip-rtp-audio;
+                        rtp-video <=> root.sip-rtp-video;
+                        set-video-src(v) => { root.set-sip-video-src(v); }
+                        set-audio-src(v) => { root.set-sip-audio-src(v); }
+                        set-max-width(v) => { root.set-sip-max-width(v); }
+                        set-rtp-audio(v) => { root.set-sip-rtp-audio(v); }
+                        set-rtp-video(v) => { root.set-sip-rtp-video(v); }
+
+                        kb-field-focused(f) => {
+                            if f {
+                                root.focused-page-y = sv.y + hl_sip_media.y + sip_media_card.focus-offset-y;
                                 root.update-lift();
                             }
                         }

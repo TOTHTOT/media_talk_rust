@@ -1,0 +1,131 @@
+// SIP 媒体/高级设置卡: 从 SipSettingsCard 拆出, 避免单个卡片内
+// KitTextField 过多触发 Slint 布局递归.
+import {
+    KitCardHeader,
+    KitMetrics,
+    KitSurface,
+    KitTextField,
+    KitTheme,
+    KitThemeContext,
+    LayoutSpace,
+    TypographyRole,
+} from "@kit";
+
+export component SipMediaCard inherits Rectangle {
+    property <KitTheme> theme: KitThemeContext.current;
+    callback set-video-src(string);
+    callback set-audio-src(string);
+    callback set-max-width(string);
+    callback set-rtp-audio(string);
+    callback set-rtp-video(string);
+    in-out property <string> video-src: "";
+    in-out property <string> audio-src: "";
+    // 视频限宽 (0 = 不限); 名不用 max-width: 与内建属性冲突
+    in-out property <string> width-limit: "";
+    in-out property <string> rtp-audio: "";
+    in-out property <string> rtp-video: "";
+    in-out property <length> focus-offset-y: 0px;
+    callback kb-field-focused(bool);
+
+    background: transparent;
+
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
+    }
+
+    VerticalLayout {
+        width: 100%;
+        padding: root.theme.spacing.unit * 5;
+        spacing: root.theme.spacing.unit * 3;
+
+        KitCardHeader {
+            title: @tr("SIP 媒体");
+        }
+
+        // 视频源: 相机 / 文件 / RTSP 网络相机
+        f7 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
+            label: @tr("视频源");
+            description: @tr("camera[:设备] / file:路径 / rtsp://");
+            text <=> root.video-src;
+            edited(text) => { root.set-video-src(text); }
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f7.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
+            }
+        }
+
+        // 音频源: 麦克风 / 文件
+        f8 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
+            label: @tr("音频源");
+            description: @tr("mic / file:路径");
+            text <=> root.audio-src;
+            edited(text) => { root.set-audio-src(text); }
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f8.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
+            }
+        }
+
+        // 视频限宽: 对端解码能力, 超宽源降采样; 0 = 不限
+        f9 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
+            label: @tr("限宽");
+            description: @tr("0 = 不限");
+            text <=> root.width-limit;
+            edited(text) => { root.set-max-width(text); }
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f9.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
+            }
+        }
+
+        // 高级: RTP 首选端口 (主叫/被叫都先尝试), 被占时回退临时端口
+        Text {
+            text: @tr("高级");
+            color: root.theme.text-secondary;
+            font-family: root.theme.typography.family;
+            font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
+            font-weight: root.theme.typography.weight-semibold;
+        }
+
+        f10 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
+            label: @tr("音频RTP端口");
+            text <=> root.rtp-audio;
+            edited(text) => { root.set-rtp-audio(text); }
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f10.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
+            }
+        }
+
+        f11 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
+            label: @tr("视频RTP端口");
+            text <=> root.rtp-video;
+            edited(text) => { root.set-rtp-video(text); }
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f11.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
+            }
+        }
+    }
+}

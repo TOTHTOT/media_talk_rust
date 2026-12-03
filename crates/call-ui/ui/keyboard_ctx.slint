@@ -1,0 +1,13 @@
+// 屏幕键盘全局上下文: 根部 kb-* 属性经此 global 下发到任意层级的
+// KitTextField 实例, 免去逐层透传 (main.slint 根部 changed 处理器镜像).
+// collapsed 为收起闩: "收起/完成"键与点空白置位, 全失焦时复位 — 键盘显隐
+// = slint 官方 TextInputInterface.text-input-focused && !collapsed (方案 D).
+export global KeyboardCtx {
+    in-out property <bool> collapsed: false;
+    // 抬升门控: 当前聚焦字段需要上移的像素数 (0 = 不抬).
+    // 由设置页/弹窗按字段底部与键盘顶边的重叠量计算; 全失焦时复位.
+    in-out property <length> lift-offset: 0px;
+    // 主窗口几何 (窗口坐标): 键盘顶边 / 最大抬升量, 由 main.slint 写入.
+    in-out property <length> keyboard-top: 0px;
+    in-out property <length> lift-max: 0px;
+}

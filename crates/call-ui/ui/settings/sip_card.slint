@@ -2,20 +2,22 @@
 // 全部写 kv; 媒体源/端口等下一通生效, 注册身份点“应用并重连”后生效.
 // 初值由 Rust 启动时从 resolve 合成结果刷入.
 import {
-    KitCard,
-    KitCardBody,
     KitCardHeader,
     KitMetrics,
+    KitSurface,
     KitSwitch,
+    KitTextField,
+    KitTheme,
     KitThemeContext,
     LayoutSpace,
+    TextPurpose,
     TypographyRole,
 } from "@kit";
 import { LucideIcons } from "@kit-icons/all.slint";
 import { IconTextButton } from "../components/icon_text_button.slint";
-import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
 
-export component SipSettingsCard inherits KitCard {
+export component SipSettingsCard inherits Rectangle {
+    property <KitTheme> theme: KitThemeContext.current;
     // 文本项写 kv (下次呼叫生效), 照 ice_card 的 set-* 模式
     callback set-server(string);
     callback set-username(string);
@@ -23,11 +25,6 @@ export component SipSettingsCard inherits KitCard {
     callback set-expires(string);
     callback set-stun(string);
     callback set-local-ip(string);
-    callback set-video-src(string);
-    callback set-audio-src(string);
-    callback set-max-width(string);
-    callback set-rtp-audio(string);
-    callback set-rtp-video(string);
     callback set-ice(bool);
     // 应用注册身份并重建 SipClient; 不逐字符触发
     callback apply-identity();
@@ -38,122 +35,124 @@ export component SipSettingsCard inherits KitCard {
     in-out property <string> expires: "";
     in-out property <string> stun: "";
     in-out property <string> local-ip: "";
-    in-out property <string> video-src: "";
-    in-out property <string> audio-src: "";
-    // 视频限宽 (0 = 不限); 名不用 max-width: 与内建属性冲突
-    in-out property <string> width-limit: "";
-    in-out property <string> rtp-audio: "";
-    in-out property <string> rtp-video: "";
     in-out property <bool> ice-enabled: false;
-    // 密码明文开关 (眼睛图标), 仅 UI 态不落库
-    in-out property <bool> show-password: false;
     // 聚焦字段在卡片内的 y 偏移 (相对卡片根), 设置页抬升门控用;
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
     in-out property <length> focus-offset-y: 0px;
     // 聚焦通知: true = 某字段获得焦点 (携带卡片内偏移), false = 失焦
     callback kb-field-focused(bool);
-    // 由 KbTextField focus-changed 在聚焦时写入
+    // 由 KitTextField has-focus 在聚焦时写入
 
-    inset: LayoutSpace.roomy;
-    gap: LayoutSpace.regular;
+    background: transparent;
 
-    KitCardHeader {
-        title: @tr("SIP 通话");
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
     }
 
-    KitCardBody {
-        // 服务器地址: ip:port
-        f1 := KbTextField {
+    VerticalLayout {
+        width: 100%;
+        padding: root.theme.spacing.unit * 5;
+        spacing: root.theme.spacing.unit * 3;
+
+        KitCardHeader {
+            title: @tr("SIP 通话");
+        }
+
+        VerticalLayout {
+            width: 100%;
+            spacing: root.theme.spacing.unit * 3;
+            // 服务器地址: ip:port
+        f1 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("服务器");
-            supporting-text: @tr("ip:port");
+            description: @tr("ip:port");
             text <=> root.server;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-server(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f1.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f1.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // SIP 账号
-        f2 := KbTextField {
+        f2 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("账号");
             text <=> root.username;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-username(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f2.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f2.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
-        // 账号密码: 密码样式遮蔽
-        f3 := KbTextField {
+        // 账号密码: KitTextField 自带密码遮蔽和 reveal 眼睛
+        f3 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("密码");
-            // 与根部属性同名, 枚举字面量需带 InputType 限定.
-            // 尾部眼睛图标切换明文/掩码 (material TextField 内建 trailing 支持)
-            input-type: root.show-password ? InputType.text : InputType.password;
-            trailing-icon: root.show-password ? @image-url("../icons/eye-off.svg") : @image-url("../icons/eye.svg");
-            trailing-icon-clicked => {
-                root.show-password = !root.show-password;
-            }
+            purpose: TextPurpose.password;
             text <=> root.password;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-password(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f3.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f3.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // 注册有效期 (秒)
-        f4 := KbTextField {
+        f4 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("注册有效期秒");
-            supporting-text: @tr("秒");
+            description: @tr("秒");
             text <=> root.expires;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-expires(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f4.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f4.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // STUN URI: 显式留空 = 仅 host 候选 (ICE 开启时生效)
-        f5 := KbTextField {
+        f5 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: "STUN";
-            supporting-text: @tr("留空仅 host 候选");
+            description: @tr("留空仅 host 候选");
             text <=> root.stun;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-stun(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f5.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f5.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
         // 本机 IP: 留空自动选择网卡 (多网卡/VPN 场景手动指定)
-        f6 := KbTextField {
+        f6 := KitTextField {
+            clearable: true;
+            width: 100%;
+            min-width: 0;
             label: @tr("本机IP");
-            supporting-text: @tr("留空自动选择网卡");
+            description: @tr("留空自动选择网卡");
             text <=> root.local-ip;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
             edited(text) => { root.set-local-ip(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f6.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
+            changed has-focus => {
+                if self.has-focus { root.focus-offset-y = f6.absolute-position.y - root.absolute-position.y; }
+                root.kb-field-focused(self.has-focus);
             }
         }
 
@@ -175,91 +174,12 @@ export component SipSettingsCard inherits KitCard {
             }
         }
 
-        // 视频源: 相机 / 文件 / RTSP 网络相机
-        f7 := KbTextField {
-            label: @tr("视频源");
-            supporting-text: @tr("camera[:设备] / file:路径 / rtsp://");
-            text <=> root.video-src;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
-            edited(text) => { root.set-video-src(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f7.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
-            }
-        }
-
-        // 音频源: 麦克风 / 文件
-        f8 := KbTextField {
-            label: @tr("音频源");
-            supporting-text: @tr("mic / file:路径");
-            text <=> root.audio-src;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
-            edited(text) => { root.set-audio-src(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f8.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
-            }
-        }
-
-        // 视频限宽: 对端解码能力, 超宽源降采样; 0 = 不限
-        f9 := KbTextField {
-            label: @tr("限宽");
-            supporting-text: @tr("0 = 不限");
-            text <=> root.width-limit;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
-            edited(text) => { root.set-max-width(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f9.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
-            }
-        }
-
-        // 高级: RTP 首选端口 (主叫/被叫都先尝试), 被占时回退临时端口
-        Text {
-            text: @tr("高级");
-            color: KitThemeContext.current.text-secondary;
-            font-family: KitThemeContext.current.typography.family;
-            font-size: KitMetrics.font-size(KitThemeContext.current, TypographyRole.control);
-            font-weight: KitThemeContext.current.typography.weight-semibold;
-        }
-
-        f10 := KbTextField {
-            label: @tr("音频RTP端口");
-            text <=> root.rtp-audio;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
-            edited(text) => { root.set-rtp-audio(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f10.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
-            }
-        }
-
-        f11 := KbTextField {
-            label: @tr("视频RTP端口");
-            text <=> root.rtp-video;
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
-            edited(text) => { root.set-rtp-video(text); }
-            focus-changed(focused) => {
-                if focused { root.focus-offset-y = f11.absolute-position.y - root.absolute-position.y; }
-                root.kb-field-focused(focused);
-            }
-        }
-
         // ICE 开关: SIP offer/answer 附带 ICE 参数, 对端不回自动回退普通 RTP
         KitSwitch {
             label: @tr("启用 ICE");
             checked <=> root.ice-enabled;
             toggled(checked) => { root.set-ice(checked); }
         }
+    }
     }
 }
