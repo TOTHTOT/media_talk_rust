@@ -3,6 +3,7 @@
 import {
     AvatarSize,
     ButtonIntent,
+    ControlSize,
     ControlWidth,
     KitAvatar,
     KitButton,
@@ -11,14 +12,16 @@ import {
     KitMetrics,
     KitPressable,
     KitScrollArea,
+    KitSurface,
+    KitTextField,
     KitTheme,
     KitThemeContext,
+    LayoutSpace,
     Tone,
     TypographyRole,
 } from "@kit";
 import { LucideIcons } from "@kit-icons/all.slint";
 import { ContactEntry } from "../components.slint";
-import { KbTextField, KeyboardCtx } from "../kb_text_field.slint";
 
 export component ContactsCard inherits Rectangle {
     property <KitTheme> theme: KitThemeContext.current;
@@ -29,10 +32,18 @@ export component ContactsCard inherits Rectangle {
     callback pick-number(string); // 点列表行, 把号码交给拨号盘
     callback dial(string); // 行内电话图标快捷拨打
 
-    background: root.theme.surface;
-    border-width: root.theme.shape.border-width;
-    border-color: root.theme.border-subtle;
-    border-radius: root.theme.shape.radius-container;
+    background: transparent;
+
+    // 卡片表面交给 KitSurface; 根 Rectangle 只负责占满父布局.
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
+    }
 
     // 编辑态: -1=新增, 否则为正在编辑的联系人 id
     property <int> editing-id: -1;
@@ -43,13 +54,15 @@ export component ContactsCard inherits Rectangle {
     }
 
     VerticalLayout {
-        // 撑满卡片: 否则布局按内容 preferred-width 走, KbTextField 会随
+        // 撑满卡片: 否则布局按内容 preferred-width 走, KitTextField 会随
         // 输入文本变长而把整张卡撑宽.
         width: 100%;
         height: 100%;
         padding: root.theme.spacing.unit * 5;
         spacing: root.theme.spacing.unit * 3;
-        alignment: start;
+        // 表单固定高度, 列表 KitScrollArea vertical-stretch: 1 吃掉剩余
+        // 高度; 用 stretch 而不是 start, 否则列表只拿到 preferred 高度.
+        alignment: stretch;
 
         Text {
             vertical-stretch: 0;
@@ -60,31 +73,26 @@ export component ContactsCard inherits Rectangle {
             font-weight: root.theme.typography.weight-semibold;
         }
 
-        // 添加/编辑表单 (编辑时点列表行的铅笔载入). KbTextField 聚焦弹屏幕键盘
-        name-input := KbTextField {
+        // 添加/编辑表单 (编辑时点列表行的铅笔载入). KitTextField 聚焦弹屏幕键盘
+        name-input := KitTextField {
+            clearable: true;
             width: 100%;
             min-width: 0;
-            vertical-stretch: 0;
             label: @tr("姓名");
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
         }
 
-        number-input := KbTextField {
+        number-input := KitTextField {
+            clearable: true;
             width: 100%;
             min-width: 0;
-            vertical-stretch: 0;
             label: @tr("号码");
-            commit-seq: KeyboardCtx.commit-seq;
-            commit-text: KeyboardCtx.commit-text;
-            delete-field: KeyboardCtx.delete-field;
         }
 
         HorizontalLayout {
             vertical-stretch: 0;
             spacing: root.theme.spacing.unit * 2;
             alignment: start;
+
             KitButton {
                 text: root.editing-id < 0 ? @tr("添加") : @tr("保存");
                 intent: ButtonIntent.primary;
@@ -131,47 +139,72 @@ export component ContactsCard inherits Rectangle {
             VerticalLayout {
                 spacing: root.theme.spacing.unit;
 
-                for c in root.contacts: KitPressable {
+                // 行背景只负责视觉; 左侧 KitPressable 负责选号, 电话/编辑/
+                // 删除按钮与它平级. KitPressable 的内容必须非交互, 否则
+                // 行会吃掉按钮点击.
+                for c in root.contacts: Rectangle {
                     width: 100%;
-                    // 行高跟随内容 (同 RecentCallRow): KitPressable 默认按钮
-                    // 高度装不下头像 + 两行文本, 否则第二行溢出 pressable,
-                    // hover 背景只盖住第一行.
-                    min-height: content.preferred-height + 2 * self.padding-block;
-                    preferred-height: self.min-height;
-                    max-height: self.min-height;
-                    intent: ButtonIntent.quiet;
-                    control-width: ControlWidth.fill;
-                    accessible-name: c.name + " " + c.number;
-                    activated => { root.pick-number(c.number); }
+                    // 行高用 Kit 的行高度量 + 一点内边距; 不能绑
+                    // row-content.preferred-height (height:100% 会反过来吃满视口,
+                    // 列表就只剩一行).
+                    height: KitMetrics.row-height(root.theme, ControlSize.comfortable)
+                        + root.theme.spacing.unit * 2;
+                    background: row-pressable.hovered ? root.theme.hover : transparent;
+                    border-radius: root.theme.shape.radius-control;
 
-                    content := HorizontalLayout {
+                    row-content := HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        padding-left: root.theme.spacing.unit * 2;
+                        padding-right: root.theme.spacing.unit * 2;
                         spacing: root.theme.spacing.unit * 2;
+                        cross-axis-alignment: center;
+                        alignment: start;
 
-                        KitAvatar {
-                            avatar-size: AvatarSize.compact;
-                            initials: "";
-                            fallback-icon: LucideIcons.user();
-                            tone: Tone.accent;
-                        }
-
-                        VerticalLayout {
+                        row-pressable := KitPressable {
                             horizontal-stretch: 1;
-                            spacing: root.theme.spacing.unit / 2;
+                            height: 100%;
+                            // KitPressable 默认 max-height 钉在按钮高; 行内
+                            // 需要随内容撑高.
+                            max-height: 100000px;
+                            intent: ButtonIntent.quiet;
+                            control-width: ControlWidth.fill;
+                            accessible-name: c.name + " " + c.number;
+                            activated => { root.pick-number(c.number); }
 
-                            Text {
-                                text: c.name;
-                                color: root.theme.text-primary;
-                                font-family: root.theme.typography.family;
-                                font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
-                                overflow: elide;
-                            }
+                            HorizontalLayout {
+                                width: 100%;
+                                height: 100%;
+                                spacing: root.theme.spacing.unit * 2;
+                                cross-axis-alignment: center;
 
-                            Text {
-                                text: c.number;
-                                color: root.theme.text-secondary;
-                                font-family: root.theme.typography.family;
-                                font-size: KitMetrics.font-size(root.theme, TypographyRole.caption);
-                                overflow: elide;
+                                KitAvatar {
+                                    avatar-size: AvatarSize.compact;
+                                    initials: "";
+                                    fallback-icon: LucideIcons.user();
+                                    tone: Tone.accent;
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: root.theme.spacing.unit / 2;
+
+                                    Text {
+                                        text: c.name;
+                                        color: root.theme.text-primary;
+                                        font-family: root.theme.typography.family;
+                                        font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: c.number;
+                                        color: root.theme.text-secondary;
+                                        font-family: root.theme.typography.family;
+                                        font-size: KitMetrics.font-size(root.theme, TypographyRole.caption);
+                                        overflow: elide;
+                                    }
+                                }
                             }
                         }
 

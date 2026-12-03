@@ -25,7 +25,9 @@ export component HomePage inherits Rectangle {
         spacing: 10px;
         // 左侧时钟卡片 (10:16 比例)
         ClockCard {
-            horizontal-stretch: 1;
+            // AppIcon 改成 KitPressable 后自然宽度变小; 用内容宽度的
+            // 33%/66% 固定左右比例, 不依赖子控件 preferred-width.
+            width: (parent.width - 20px) * 0.33;
             sip-registered: root.sip-registered;
             clock-text: root.clock-text;
             date-text: root.date-text;
@@ -39,7 +41,7 @@ export component HomePage inherits Rectangle {
 
         // 右侧: 应用网格 + 最近通话
         VerticalLayout {
-            horizontal-stretch: 2;
+            width: (parent.width - 20px) * 0.66;
             spacing: 12px;
 
             AppGrid {
@@ -51,7 +53,8 @@ export component HomePage inherits Rectangle {
 
             // 固定高度: 头部 + 三条两行通话记录; 更多记录在卡片内滚动.
             RecentCalls {
-                height: 220px;
+                // 约 3 条两行通话记录; 跟随页面高度, 不写死 220px.
+                height: root.height * 0.36;
                 call-log: root.call-log;
                 redial(num) => { root.redial(num); }
             }

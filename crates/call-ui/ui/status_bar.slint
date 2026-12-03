@@ -33,7 +33,8 @@ export component StatusBar inherits Rectangle {
 
     background: KitThemeContext.current.surface;
     width: 100%;
-    height: 7%;
+    height: KitMetrics.control-height(KitThemeContext.current, ControlSize.medium)
+        + KitThemeContext.current.spacing.unit * 2;
     horizontal-stretch: 1;
 
     HorizontalLayout {

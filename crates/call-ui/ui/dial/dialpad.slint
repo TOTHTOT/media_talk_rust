@@ -2,6 +2,7 @@
 // 按钮不写死尺寸, 用 stretch 随可用空间放大 (触屏好按)
 import {
     ButtonIntent,
+    ControlSize,
     ControlWidth,
     KitButton,
     KitCard,
@@ -20,8 +21,6 @@ export component Dialpad inherits KitCard {
 
     callback dial(string);
 
-    inset: LayoutSpace.roomy;
-    gap: LayoutSpace.regular;
     vertical-stretch: 1;
 
     VerticalLayout {
@@ -31,11 +30,13 @@ export component Dialpad inherits KitCard {
         // 唤起屏幕键盘遮挡拨号盘 (方案 D 下任何 TextInput 聚焦都弹键盘).
         // 视觉上照旧: 下划线 + 占位提示, 内容由下方按键写入.
         KitSurface {
-            vertical-stretch: 0;
-            height: 56px;
+            height: max(
+                KitThemeContext.current.spacing.unit * 12,
+                KitMetrics.control-height(KitThemeContext.current, ControlSize.comfortable)
+                    + KitThemeContext.current.spacing.unit * 2
+            );
             level: SurfaceLevel.inset;
             inset: LayoutSpace.compact;
-            border: SurfaceBorder.subtle;
 
             Text {
                 width: 100%;
@@ -53,18 +54,21 @@ export component Dialpad inherits KitCard {
 
         HorizontalLayout {
             spacing: KitThemeContext.current.spacing.unit * 3;
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "1";
                 activated => { root.number-text += "1"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "2";
                 activated => { root.number-text += "2"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
@@ -75,18 +79,21 @@ export component Dialpad inherits KitCard {
 
         HorizontalLayout {
             spacing: KitThemeContext.current.spacing.unit * 3;
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "4";
                 activated => { root.number-text += "4"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "5";
                 activated => { root.number-text += "5"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
@@ -97,18 +104,21 @@ export component Dialpad inherits KitCard {
 
         HorizontalLayout {
             spacing: KitThemeContext.current.spacing.unit * 3;
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "7";
                 activated => { root.number-text += "7"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "8";
                 activated => { root.number-text += "8"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
@@ -119,18 +129,21 @@ export component Dialpad inherits KitCard {
 
         HorizontalLayout {
             spacing: KitThemeContext.current.spacing.unit * 3;
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "*";
                 activated => { root.number-text += "*"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
                 text: "0";
                 activated => { root.number-text += "0"; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
@@ -141,6 +154,7 @@ export component Dialpad inherits KitCard {
 
         HorizontalLayout {
             spacing: KitThemeContext.current.spacing.unit * 4;
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;
@@ -148,6 +162,7 @@ export component Dialpad inherits KitCard {
                 text: @tr("清除");
                 activated => { root.number-text = ""; }
             }
+
             KitButton {
                 horizontal-stretch: 1;
                 control-width: ControlWidth.fill;

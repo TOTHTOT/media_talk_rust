@@ -2,10 +2,9 @@
 // video-frame 通路). 录制/截图是占位 (toast 暂不支持), 见设计文档预留节
 import {
     ButtonIntent,
-    ControlWidth,
     KitIconButton,
     KitMetrics,
-    KitPressable,
+    KitNavigationAction,
     KitScrollArea,
     KitTheme,
     KitThemeContext,
@@ -97,12 +96,20 @@ export component MonitorPage inherits Rectangle {
     if root.sidebar-open: Rectangle {
         x: 0;
         y: 0;
-        width: 260px;
+        width: root.width * 0.25;
         height: 100%;
         z: 1;
+        // 侧栏贴左边缘: 左侧直角, 只保留右侧圆角.
         background: root.theme.surface;
+        border-top-left-radius: 0;
+        border-bottom-left-radius: 0;
+        border-top-right-radius: root.theme.shape.radius-container;
+        border-bottom-right-radius: root.theme.shape.radius-container;
+        clip: true;
 
         VerticalLayout {
+            width: 100%;
+            height: 100%;
             padding: root.theme.spacing.unit * 3;
             spacing: root.theme.spacing.unit;
 
@@ -128,28 +135,16 @@ export component MonitorPage inherits Rectangle {
                 VerticalLayout {
                     spacing: root.theme.spacing.unit;
 
-                    for cam in root.display-cameras: Rectangle {
-                        height: root.theme.spacing.unit * 10;
-                        background: cam.id == root.selected-id ? root.theme.accent-subtle : transparent;
-                        border-radius: root.theme.shape.radius-control;
-
-                        KitPressable {
-                            width: 100%;
-                            height: 100%;
-                            intent: ButtonIntent.quiet;
-                            control-width: ControlWidth.fill;
-                            accessible-name: cam.name;
-                            activated => { root.select-camera(cam.id); }
-
-                            Text {
-                                text: cam.name;
-                                color: root.theme.text-primary;
-                                font-family: root.theme.typography.family;
-                                font-size: KitMetrics.font-size(root.theme, TypographyRole.control);
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
+                    for cam in root.display-cameras: KitNavigationAction {
+                        option-data: {
+                            token: cam.id,
+                            generation: 1,
+                            label: cam.name,
+                            description: "",
+                            disabled: false,
+                        };
+                        selected: cam.id == root.selected-id;
+                        chosen(row) => { root.select-camera(row.token); }
                     }
                 }
             }
