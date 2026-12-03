@@ -141,7 +141,7 @@ OSK 按键 -> KeyboardController -> WindowEvent::KeyPressed / Key::Backspace
 |---|---|---|
 | `AppIcon`（`TouchArea + accessible-role`） | `KitCard`/`KitSurface` + `KitPressable` + `KitIcon` + `KitBadge` | 点击、焦点、无障碍交给 KitPressable；图标盒和角标保持业务视觉 |
 | 联系人行（`KitPressable` 内嵌 `KitIconButton`） | 行背景 `Rectangle` + 左侧 `KitPressable` + 右侧三个 `KitIconButton` 平级 | `KitPressable` 内容必须非交互；hover 背景绑定左侧 pressable 的 `hovered` |
-| 监控侧栏（手绘 `Rectangle` + 260px） | `KitSurface` + `KitNavigationAction` 行 | 摄像头选择是导航动作，不需要 `KitSidebar` 的应用级结构 |
+| 监控侧栏（手绘 `Rectangle` + 260px） | 贴左 `Rectangle`（右侧圆角）+ `KitNavigationAction` 行 | 摄像头选择是导航动作；左侧贴边所以左侧直角，表面保留主题令牌 |
 | 摄像头/设备行 | `KitOption` 或 `KitNavigationAction` | 稳定 token、焦点、选中态由 Kit 管 |
 | `CameraDialogFooter`（112px 固定按钮） | `KitDialogFooter` + `KitButtonGroup`，或 `HorizontalLayout` + `horizontal-stretch` | 不写死按钮宽度 |
 | `AppToast`（定位壳 + `KitToast`） | 保留定位壳，后续可换 `KitToastHost` | 现在已是 KitToast，不是自研视觉；队列迁移到 Rust 再上 Host |

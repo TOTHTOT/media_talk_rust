@@ -42,7 +42,7 @@
 - [x] 5.1 联系人行改为“行背景 `Rectangle` + 左侧 `KitPressable` + 右侧电话/编辑/删除 `KitIconButton` 平级”
 - [x] 5.2 联系人行 hover/pressed 背景绑定左侧 `KitPressable.hovered`/`pressed`，行内容加 `cross-axis-alignment: center`
 - [x] 5.3 `ContactsCard` 表面改用 `KitCard`/`KitSurface`；`KitScrollArea` 的 overlay/gutter 按 Kit 手册处理（已用 `KitSurface` 背景；根 Rectangle 仅负责占满父布局；overlay 滚动条保留，行右侧已有 padding）
-- [x] 5.4 监控侧栏改用 `KitSurface` + `KitNavigationAction` 行，删除 260px 固定宽度和手绘行背景（根 Rectangle 只负责尺寸/层级，表面已 KitSurface）
+- [x] 5.4 监控侧栏改用 `KitNavigationAction` 行，删除 260px 固定宽度和手绘行背景（侧栏贴左，保留右侧圆角/左侧直角；表面用主题令牌）
 - [x] 5.5 摄像头/设备/profile 行改用 `KitOption` 或 `KitNavigationAction`；删除行内自绘选中背景（设备/profile 行已改；摄像头卡行无行点击，保留布局+删除按钮）
 - [x] 5.6 `CameraDialogFooter` 改用 `KitDialogFooter` + `KitButtonGroup` 或 stretch 布局，删除 112px 固定按钮宽
 - [x] 5.7 评估 `AppToast` → `KitToastHost`；若队列仍留在 Slint，保留 `KitToast` 定位壳并记录后续项
