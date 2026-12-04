@@ -55,32 +55,22 @@ ICE 媒体 SHALL 支持两种传输模式：
 
 ### Requirement: BUNDLE 的退化与支持边界
 
-未实现真 BUNDLE 时，answer MUST NOT 声明 `a=group:BUNDLE`；对端 SHALL 退化为每条 m-line 独立传输。实现真 BUNDLE 后，MUST 使用单 agent、单 5-tuple、一个 `rtpbin` session 承载多 SSRC/PT，并 MUST 通过 `a=mid` 正确映射 m-line。
+本 change SHALL 在阶段 F 实现真 BUNDLE。阶段 F 落地前，answer MUST NOT 声明 `a=group:BUNDLE`，对端 SHALL 退化为每条 m-line 独立传输；阶段 F 完成后，answer MUST 带 `a=group:BUNDLE` 与 `a=mid`。
 
-#### Scenario: 未实现真 BUNDLE
-- **WHEN** offer 带 `a=group:BUNDLE`
+真 BUNDLE MUST 使用单 agent、单 5-tuple、一个 `rtpbin` session 承载多 SSRC/PT，并 MUST 通过 `a=mid` 正确映射 m-line。
+
+#### Scenario: 阶段 F 前退化
+- **WHEN** offer 带 `a=group:BUNDLE` 且阶段 F 尚未落地
 - **THEN** answer MUST NOT 写 `a=group:BUNDLE`
 - **AND** 每条 m-line MUST 保留自己的 ICE 凭据/候选
 - **AND** 通话仍可用
 
-#### Scenario: 真 BUNDLE（后续）
+#### Scenario: 真 BUNDLE（阶段 F）
 - **WHEN** 本端接受 BUNDLE
 - **THEN** 所有 m-line MUST 共用一个 5-tuple
 - **AND** RTP/RTCP MUST 按 mux 或 component 2 规则进入同一个 session
 - **AND** 音频/视频 SSRC/PT MUST 能正确路由
-
-### Requirement: TURN relay
-
-配置 TURN 时，ICE agent SHALL 生成 relay 候选并把它们写进 SDP；未配置 TURN 时 MUST NOT 伪造 relay 候选。TURN 凭据 MUST NOT 出现在日志或 UI 明文中。
-
-#### Scenario: 对称 NAT 走 relay
-- **WHEN** 双方 host/srflx 候选无法配对，且配置了可用 TURN
-- **THEN** ICE SHALL 使用 relay 候选建立通路
-
-#### Scenario: 未配置 TURN
-- **WHEN** 没有 TURN 配置
-- **THEN** SDP MUST NOT 包含 relay 候选
-- **AND** 跨对称 NAT 失败时 MUST 暴露为 ICE Failed
+- **AND** answer MUST 带 `a=group:BUNDLE` 与 `a=mid`
 
 ### Requirement: RTP/RTCP 端口
 

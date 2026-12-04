@@ -122,7 +122,7 @@ x264enc: Output keyframe
 - 普通 RTP / PBX 媒体锚定场景仍可用。
 - 接收侧音画同步：jitterbuffer + RTCP SR + `ntp-sync`；视频/音频共享同一 clock/base_time。
 - 发送侧产生 SR；对端能对齐我们发出的音视频。
-- PLI/FIR 能触发关键帧；NACK/RTX、TURN、真 BUNDLE 按阶段落地。
+- PLI/FIR 能触发关键帧；真 BUNDLE 本期落地；NACK/RTX、TURN 后续。
 - 所有传输分支都有 SDP fixture 和 headless 回归测试。
 
 **Non-Goals:**
@@ -131,7 +131,7 @@ x264enc: Output keyframe
 - 不引入 DTLS/SRTP；当前是明文 RTP/ICE。
 - 不改 SIP 注册状态机、不做注册身份热重载。
 - 不重做通话 UI；只补状态/统计/错误提示。
-- 不在第一阶段做真 BUNDLE / NACK/RTX / TURN；这些是后续阶段，见开放问题。
+- NACK/RTX、TURN 不在本期；真 BUNDLE 本期做。
 
 ## Transport Model
 
@@ -196,13 +196,13 @@ struct TransportSpec {
 
 替代方案：整个 offer 只支持一种模式。代价是遇到混合 offer 必须拒绝或猜错，不可取。
 
-### D2：主叫默认发非 mux offer（待确认）
+### D2：主叫默认发非 mux offer（已定）
 
 非 mux 是 RFC 默认，手机默认就是它；桌面 Linphone 也支持。主叫发非 mux 可以最大化兼容性；mux 只在被叫 answer 里按 offer 镜像。
 
 替代方案：主叫发 mux，少一个 component/端口。代价是手机默认 offer 可能接不住，且需要客户改配置，违背“兼容性由本端承担”的原则。
 
-此项列为开放问题 Q1；编码前确认。
+已定（2026-12-04）：主叫默认非 mux；不增加配置项。
 
 ### D3：mux 接收直接用 `rtpbin`，不写拆包器
 
@@ -228,9 +228,9 @@ struct TransportSpec {
 
 - 非 BUNDLE：音频/视频各一个 session。
 - BUNDLE：整组一个 session，多 SSRC/PT。
-- 发送与接收放进同一个 session：PLI/FIR 的 `GstForceKeyUnit` 才能从接收侧到发送侧编码器；NACK 的 `GstRTPRetransmissionRequest` 才有发送缓存可查。
+- 发送与接收放进同一个 session：PLI/FIR 的 `GstForceKeyUnit` 才能从接收侧到发送侧编码器；后续 NACK/RTX 也能复用同一 session 的 storage/缓存。
 
-替代方案：收发继续分离，用桥接把 RTCP 反馈转成 `force_keyframe()` 调用。可行但只能覆盖 PLI/FIR，NACK/RTX 仍需要共享 session/storage；不作为主方案。
+替代方案：收发继续分离，用桥接把 RTCP 反馈转成 `force_keyframe()` 调用。可行但只能覆盖 PLI/FIR，后续 NACK/RTX 仍需要共享 session/storage；不作为主方案。
 
 ### D7：component 2 用 `nicesrc(2)`/`nicesink(2)`，状态按 component 汇总
 
@@ -240,23 +240,23 @@ struct TransportSpec {
 
 替代方案：mux 时也建 2 个 component，RTCP 走 component 2。这会让手机默认 offer 的 answer 多出 component 2，和 mux 语义冲突；不做。
 
-### D8：PLI/FIR 先做，NACK/RTX 后置
+### D8：本期只做 PLI/FIR，NACK/RTX 不做
 
-PLI/FIR 的链路已验证：`rtpsession` 解析 → `GstForceKeyUnit` → x264 关键帧。先补 SDP `a=rtcp-fb` 和发送侧 PLI。
+PLI/FIR 的链路已验证：`rtpsession` 解析 → `GstForceKeyUnit` → x264 关键帧。本期补 SDP `a=rtcp-fb` 和发送侧 PLI。
 
-NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓存；工作量大，且取决于对端是否要求。列为开放问题 Q2。
+NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓存；工作量大，且取决于对端是否要求。已定（2026-12-04）：本期不做，后续单独立项。
 
-### D9：真 BUNDLE 最后做，未实现前显式退化
+### D9：真 BUNDLE 本期做（阶段 F）；阶段 F 前显式退化
 
-当前 answer 不写 `a=group:BUNDLE`，对端会退化为每条 m-line 独立传输，通话仍可用。真 BUNDLE 需要单 agent + 单 5-tuple + 收发两侧复用，是最大的一次重构；列为开放问题 Q3。
+真 BUNDLE 需要单 agent + 单 5-tuple + 收发两侧复用，是最大的一次重构。已定（2026-12-04）：本期做（阶段 F）。阶段 F 落地前 answer 不写 `a=group:BUNDLE`，对端退化为每条 m-line 独立传输；阶段 F 完成后 answer MUST 带 group 与 mid。
 
-### D10：TURN 独立于主链路
+### D10：TURN 本期不做
 
-`IceConfig` 增加 TURN URI/凭据，libnice 生成 relay 候选，SDP 透传。TURN 不改变 `rtpbin`/SDP 主体；可与 component 2 并行。列为开放问题 Q4。
+`IceConfig` 增加 TURN URI/凭据，libnice 生成 relay 候选，SDP 透传。TURN 不改变 `rtpbin`/SDP 主体；可与 component 2 并行。已定（2026-12-04）：本期不做，后续单独立项。
 
-### D11：不自己写 RTCP/NACK/RTX
+### D11：不自己写 RTCP；NACK/RTX 不在本期
 
-`rtpsession` 已经解析 SR/RR/SDES/PLI/FIR/NACK；`rtprtxsend`/`rtprtxreceive`/`rtpstorage` 已实现 RFC 4588。只做接线和 SDP 协商，不重复造轮子。
+`rtpsession` 已经解析 SR/RR/SDES/PLI/FIR/NACK；`rtprtxsend`/`rtprtxreceive`/`rtpstorage` 已实现 RFC 4588。本期只接 PLI/FIR；NACK/RTX 留作后续，不重复造轮子。
 
 ## Risks / Trade-offs
 
@@ -267,7 +267,7 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 - **[component 2 端口/SDP 不一致]** → `media_endpoint` 按 component 取端口；answer 的 `a=rtcp` 必须等于 component 2 实际端口；加 SDP round-trip 测试。
 - **[发送 mux 的 caps/segment]** → `funnel` 已验证；`nicesink` 仍需 spike；必要时在 `funnel` 前加 capsfilter/queue。
 - **[BUNDLE 的 SSRC/PT 路由]** → 一个 session 多 PT 需要 `request-pt-map` 返回正确 clock-rate；先做单 session 双 PT spike。
-- **[编解码矩阵]** → ICE 路径目前只支持 Opus/H264；客户设备若有 PCMU/H265，另开范围（Q6）。
+- **[编解码矩阵]** → 本期只支持 Opus/H264；客户设备若有 PCMU/H265，另开范围。
 - **[发送侧 SR 与 pacing]** → `funnel` + `udpsink sync=true` 已验证可用；文件源/非 live 源的 pacing 需复核。
 
 ## Migration Plan
@@ -301,21 +301,20 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 - 收发同 session，PLI/FIR 有去处。
 - 验收：对端收到 SR；丢包后 PLI 能触发关键帧。
 
-### Phase D：RTCP 反馈
+### Phase D：RTCP 反馈（只做 PLI/FIR）
 
-- SDP `a=rtcp-fb`；PLI/FIR 收发；随后 NACK/RTX（视 Q2）。
-- 验收：PLI 往返、关键帧；NACK 重传（如做）。
+- SDP `a=rtcp-fb`；PLI/FIR 收发。
+- 验收：PLI 往返、关键帧。
 
-### Phase E：TURN
+### Phase E：TURN（后置，不在本期）
 
-- `IceConfig` TURN；SDP relay；coturn 测试。
-- 验收：对称 NAT 下走 relay。
+- 本期不做；后续单独立项：`IceConfig` TURN、SDP relay、coturn 测试。
 
-### Phase F：真 BUNDLE
+### Phase F：真 BUNDLE（本期做）
 
 - 单 agent/单 5-tuple；一个 `rtpbin` session；发送 `rtpfunnel`。
 - 验收：BUNDLE offer/answer；音频+视频同一 transport。
-- 未完成前 answer 不写 `a=group:BUNDLE`。
+- 阶段 F 前 answer 不写 `a=group:BUNDLE`；完成后写 group+mid。
 
 ## Test Plan
 
@@ -335,31 +334,32 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 - `rtpfunnel` 负例：断言 RTCP 不到对端（防止回归到错误元素）。
 - component 2 环回：两个 agent，component 1/2 都能收发。
 - PLI/FIR：PLI → `GstForceKeyUnit` → 关键帧。
-- BUNDLE（如做）：单 session 双 PT/SSRC，`request-pt-map` 正确。
+- BUNDLE（本期做）：单 session 双 PT/SSRC，`request-pt-map` 正确。
 
 ### 真机
 
 - Android Linphone 默认 offer（无 mux + component 2）。
 - 桌面 Linphone Bundle 开/关。
 - PBX `[recording]` 关（SDP 透传）/开（媒体锚定）。
-- 跨 NAT / TURN。
+- BUNDLE 通话（本期）。
+- 跨 NAT（TURN 后置）。
 - RK3566：ALSA 时钟、CPU、jitterbuffer latency。
 
 ## Open Questions
 
-### P0（编码前必须定）
+### 已决（2026-12-04）
 
-1. **主叫 offer 走 mux 还是非 mux？** 建议非 mux（component 2），兼容性最好；mux 只做 answer 镜像。
-2. **NACK/RTX 做不做？** 建议先 PLI/FIR；NACK/RTX 后置。
-3. **真 BUNDLE 做不做？** 建议先退化（answer 不写 group），真 BUNDLE 后置。
-4. **TURN 现在做还是后置？** 取决于客户是否有跨网场景。
-5. **发送侧 SR 是否必须？** 建议必须，否则对端无法对齐我们发出的音视频。
-6. **客户编解码矩阵？** 当前 ICE 只支持 Opus/H264；PCMU/H265 设备是否在范围内。
+1. **主叫 offer**：默认非 mux（component 2）；mux 只做 answer 镜像。
+2. **NACK/RTX**：本期不做，只做 PLI/FIR。
+3. **真 BUNDLE**：本期做（阶段 F）。
+4. **TURN**：本期不做，后置。
+5. **发送侧 SR**：必须。
+6. **编解码**：只支持 Opus/H264；PCMU/PCMA/H265 不在本期。
 
 ### P1（实现前 spike）
 
 1. `nicesrc(2)`/`nicesink(2)` + caps + per-component 状态。
-2. BUNDLE 单 session 多 PT（若 Q3 做）。
+2. BUNDLE 单 session 多 PT（本期做，必跑）。
 3. 主动发 PLI（`rtph264depay request-keyframe`）。
 4. 1.24.13 板上复核。
 5. `funnel` + `nicesink`。
@@ -367,8 +367,8 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 
 ### P2（互通验收）
 
-- 手机默认、桌面 Bundle、PBX、TURN、跨网。
-- 编解码：Opus/H264 之外的设备是否要支持。
+- 手机默认、桌面 Bundle、PBX、BUNDLE、跨网。
+- 编解码：本期只 Opus/H264；PCMU/PCMA/H265 另开范围。
 
 ## Appendix: 复现要点
 

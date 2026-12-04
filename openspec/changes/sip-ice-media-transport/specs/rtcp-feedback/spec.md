@@ -2,7 +2,7 @@
 
 ### Requirement: SDP 反馈协商
 
-SDP offer/answer SHALL 按 PT 解析和生成 `a=rtcp-fb`。实现 MUST 记录对端支持的反馈类型（至少 `nack pli`、`ccm fir`、`nack`），并按协商结果决定是否发送对应反馈。未协商的反馈类型 MUST NOT 主动发送。
+SDP offer/answer SHALL 按 PT 解析和生成 `a=rtcp-fb`。实现 MUST 记录对端支持的反馈类型（至少 `nack pli`、`ccm fir`），并按协商结果决定是否发送对应反馈。未协商的反馈类型 MUST NOT 主动发送。NACK/RTX 不在本期。
 
 #### Scenario: 对端支持 PLI
 - **WHEN** 对端 SDP 包含 `a=rtcp-fb:<pt> nack pli`
@@ -41,25 +41,11 @@ SDP offer/answer SHALL 按 PT 解析和生成 `a=rtcp-fb`。实现 MUST 记录�
 - **THEN** PLI 发送 MUST 限速/去重
 - **AND** MUST NOT 每帧都发
 
-### Requirement: NACK/RTX（后续阶段）
-
-若启用 NACK/RTX，发送侧 SHALL 使用 `rtprtxsend`/`rtpstorage` 缓存已发 RTP，接收侧 SHALL 使用 `rtprtxreceive` 还原重传包；SDP MUST 协商 RTX PT（`a=rtpmap:<rtx-pt> rtx/90000`、`a=fmtp:<rtx-pt> apt=<media-pt>`）。未启用时 MUST NOT 声明 RTX。
-
-#### Scenario: NACK 重传
-- **WHEN** 接收侧发现丢包且双方协商了 NACK/RTX
-- **THEN** 发送侧 SHALL 按 NACK 重传对应包
-- **AND** 接收侧 SHALL 用 RTX 流恢复原包
-
-#### Scenario: 未协商 RTX
-- **WHEN** 双方没有协商 RTX
-- **THEN** 实现 MUST NOT 发送 RTX 包
-- **AND** 丢包恢复只能依赖 PLI/FIR 关键帧
-
 ### Requirement: 反馈可观测
 
-通话状态/统计 SHALL 能显示 PLI/FIR/NACK 的发送/接收计数，便于判断“画面花了但没请求关键帧”还是“请求了但对端没响应”。
+通话状态/统计 SHALL 能显示 PLI/FIR 的发送/接收计数，便于判断“画面花了但没请求关键帧”还是“请求了但对端没响应”。
 
 #### Scenario: 统计可读
-- **WHEN** 通话中发生 PLI/FIR/NACK
+- **WHEN** 通话中发生 PLI/FIR
 - **THEN** 计数 MUST 单调增长
 - **AND** 挂断后 MUST 复位
