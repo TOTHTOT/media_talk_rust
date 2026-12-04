@@ -13,8 +13,10 @@
   在同一时间基** (需要 RTCP SR)、**sink 尊重 PTS** (`sync=true`).
 - 当前代码里 SIP/RTP 路径的 sink **已经**在按 PTS 等待; 真正缺的是
   **RTCP SR 对齐**与 **jitterbuffer**, 以及 ICE 路径的 `sync=false`.
-- `rtpbin` 能补上 SR/jitter/同步, 但前提是先把 **RTCP 收流**接进来,
-  而这一步又和现有的**对称 RTP 共享 socket**、`a=rtcp-mux` 的 SDP 应答冲突.
+- `rtpbin` 能补上 SR/jitter/同步. RTCP 收流有两种接法: 对端声明
+  `a=rtcp-mux` 时, 直接把混流喂给 `rtpbin.recv_rtp_sink` (`rtpsession`
+  会自动识别 RTCP, 不需要拆包); 对端不 mux 时, 才需要单独的 RTCP 端口
+  (UDP port+1) 或 ICE component 2 接到 `recv_rtcp_sink`.
 
 ## 2. GStreamer 时间模型: `render_time` 从哪来
 
@@ -144,10 +146,10 @@ jitterbuffer. 而 **ICE 通话与监控观景**的 tap 是显式 `sync=false`,
 
 | 缺失项                    | 位置                                                                                        | 影响                                           |
 | ------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| 没有 RTCP 输入            | `RtpRecvConfig` 只有 RTP 端口 (`rtp_recv/config.rs:11-45`), `bind_recv_sockets` 只绑 RTP 对 | 收不到 SR, 两路 PTS 各以自身首包为零点         |
+| 没有 RTCP 输入            | `RtpRecvConfig` 只有 RTP 端口 (`rtp_recv/config.rs:11-45`), `bind_recv_sockets` 只绑 RTP 对 | 收不到 SR, 两路 PTS 各以自身首包为零点; mux 流可直接接 rtpbin, 非 mux 才需单独 RTCP 端口 |
 | 没有 jitterbuffer         | 视频/音频头直接 `udpsrc → depay` (`receiver.rs:432-479`, `:673-709`)                        | 乱序/丢包时 PTS 抖动直接透传, 迟到帧无缓冲     |
 | ICE 路径 `sync=false`     | `ice_media.rs:680-684`, `:717-721`                                                          | 即使 PTS 正确也不会等待                        |
-| SDP 应答声明 `a=rtcp-mux` | `call-ui/src/session/ice.rs:330-355`                                                        | 对端把 RTCP 发到 RTP 同端口, 当前无人拆分/接收 |
+| SDP 应答声明 `a=rtcp-mux` | `call-ui/src/session/ice.rs:330-355`                                                        | 对端把 RTCP 发到 RTP 同端口; 直接喂 rtpbin 即可, rtpsession 会识别 RTCP |
 
 当前 `RtpRecvConfig` 音频路 caps 带 `clock-rate` (`receiver.rs:682-691`),
 **视频路 caps 没带 `clock-rate`** (`receiver.rs:440-449`) —— 接 jitterbuffer
@@ -179,6 +181,10 @@ flowchart TD
     O0 --> AD["rtppcmudepay → mulawdec → audioconvert"] --> AS["autoaudiosink<br/>sync=true"]
     O1 --> VD["rtph264depay → parse → bs"] --> VB["现有 tap / record 分支<br/>appsink 建议保持 sync=true"]
 ```
+
+> 上图是 RTCP 独立端口的接法. 对端声明 `a=rtcp-mux` 时**不需要**
+> 单独的 RTCP `udpsrc`: 混流直接从 RTP 的 `udpsrc` 进 `recv_rtp_sink_N`,
+> `rtpsession` 会按包内容把 RTCP 分出来.
 
 ### 5.2 同步发生在 rtpbin 内部
 
@@ -226,26 +232,31 @@ sequenceDiagram
 | --------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------- |
 | 建 rtpbin 并挂进 pipeline               | `rtp_recv/receiver.rs:111-136`       | 每 pipeline 一个 rtpbin; 连 `request-pt-map`                                     |
 | 拆 `VideoHead` / `AudioHead` 的链头语义 | `receiver.rs:424-479`, `:666-709`    | 链头从 `udpsrc.src` 变为 `rtpbin.recv_rtp_src_N`                                 |
-| 增加 RTCP udpsrc 与 pad 连接            | `receiver.rs` 两个 head 构造函数     | `recv_rtp_sink_%u` / `recv_rtcp_sink_%u`                                         |
+| 非 mux 时增加 RTCP udpsrc               | `receiver.rs` 两个 head 构造函数     | RTP 接 `recv_rtp_sink_%u`; 独立 RTCP 接 `recv_rtcp_sink_%u`; mux 时不需要       |
 | 补视频 caps 的 `clock-rate`             | `receiver.rs:440-449`                | 与音频口径对齐 (`:687`)                                                          |
 | `request-pt-map` 回调                   | 新增                                 | 返回 `media/payload/clock-rate/encoding-name`                                    |
 | `stop()` 的 EOS 注入                    | `receiver.rs:66-89`                  | 现按 `udpsrc.src` pad 注入; 插入 rtpbin 后需重新决定 (通话路径可只切 Null)       |
 | 统计 probe 位置                         | `receiver.rs:464-470`, `:697-702`    | 保持装在 RTP `udpsrc.src` 上, 不要挪到 depay 后                                  |
-| `RtpRecvConfig`                         | `rtp_recv/config.rs:11-45`           | 新增 RTCP 端口/socket 字段                                                       |
-| socket 绑定                             | `call-ui/src/session/types.rs:53-83` | 目前只绑 RTP 一对; 传统 RTCP 需绑 `port+1`, 且**不能**复用对称 RTP 的共享 socket |
-| SDP 应答                                | `call-ui/src/session/ice.rs:330-355` | 若走传统 RTCP, 不应再镜像 `a=rtcp-mux`                                           |
+| `RtpRecvConfig`                         | `rtp_recv/config.rs:11-45`           | 仅非 mux 路径需要 RTCP 端口/socket 字段; mux 复用 RTP socket                     |
+| socket 绑定                             | `call-ui/src/session/types.rs:53-83` | 仅非 mux 路径需绑 `port+1`; mux 时 RTCP 与 RTP 共用同一 socket                    |
+| SDP 应答                                | `call-ui/src/session/ice.rs:330-355` | mux 可继续镜像 `a=rtcp-mux`; 非 mux 时 answer 带 `a=rtcp:<port>`                  |
 
 ### 5.5 前提与风险
 
-1. **RTCP 输入是硬前提.** `rtpbin` 没有 rtcp-mux 输入支持: 本机
-   `gst-inspect-1.0 rtpbin` 无相关属性, 也没有 `rtpdemux` 元素. 而当前
-   answer 会镜像 offer 的 `a=rtcp-mux`, 对端会把 RTCP 发到 RTP 同端口.
-   两条路: 不再声明 `a=rtcp-mux` 并按 `port+1` 绑 RTCP, 或自己拆 mux.
-2. **对称 RTP 共享 socket 只能给 RTP.** RTCP 必须另起 socket, 涉及
+1. **RTCP 输入有两条路, 不是只有拆包.** 对端声明 `a=rtcp-mux` 时,
+   混流直接进 `rtpbin.recv_rtp_sink`; `rtpsession.c` 的
+   `rtp_session_process_rtp` 在 RTP 解析失败时会转
+   `rtp_session_process_rtcp`, 本机 1.28.6 实测和 1.24.13 源码都验证过.
+   但对 mux 流要让 SR 真正参与 NTP 对齐, 还必须请求一个
+   `recv_rtcp_sink` pad (可接空源), 否则 `rtpbin` 不建立 `sync_src`
+   路径; 见 5.7. 对端不 mux 时, 才需要独立 RTCP 端口: UDP 绑
+   `port+1`, ICE 用 component 2.
+2. **对称 RTP 共享 socket 只影响非 mux 路径.** mux 时 RTCP 和 RTP 共用
+   一个 socket, 不需要额外绑定; 非 mux 才需要另起 RTCP socket, 涉及
    `RecvSockets` / `bind_recv_sockets` 的结构调整.
-3. **ICE 链路不适用.** `ice_media.rs` 用 `nicesrc/nicesink`, RTCP 需要
-   component 2 或 rtcp-mux 拆分 (见 [README.md](../README.md) 已知问题第 14 项),
-   属于另一项工作.
+3. **ICE 同样分两种.** mux 时 `nicesrc(1)` 的混流直接接
+   `rtpbin.recv_rtp_sink`; 非 mux 时才需要 `nicesrc(2)` 接
+   `recv_rtcp_sink`, 并补齐 component 2 候选和 `a=rtcp`.
 4. **对端必须真的发 SR.** 若对端不发/很少发, `ntp-sync` 无输入, 退化为
    "只有 jitterbuffer"; 且首个 SR 到达前会有收敛期.
 5. **延迟取舍.** `latency` 越大越抗抖动, 但通话延迟越明显; 这也是
@@ -255,11 +266,32 @@ sequenceDiagram
 
 ### 5.6 建议的落地顺序
 
-1. **只加 RTCP 接收** (不动 rtpbin), 在日志里确认能收到对端 SR;
-2. **插入 `rtpjitterbuffer`** 到两条接收轨 (2-3 行), 先解决抖动问题;
-3. **再换 rtpbin** 并打开 `ntp-sync`, 让两路 PTS 同基准;
+1. **直接把现有 RTP 混流接到 `rtpbin.recv_rtp_sink`**, 日志确认 mux 的
+   RTCP SR 能被解析 (不需要先加 RTCP `udpsrc`);
+2. **非 mux 路径再补独立 RTCP 端口/component 2**, 接 `recv_rtcp_sink`;
+3. **打开 `ntp-sync` 并请求空的 `recv_rtcp_sink`**, 用合成的 RTP+SR
+   断言两路 PTS 对齐;
 4. 视频侧按需求选 `appsink sync=true` (简单, 有固定延迟) 或
    "tap 带 PTS + UI 调度" (低延迟, 工作量大).
+
+### 5.7 实测结论 (GStreamer 1.28.6)
+
+- **接收 mux**: RTP+RTCP 混流直接送 `rtpbin.recv_rtp_sink_N`,
+  `rtpsession` 会把 RTCP 识别出来; 日志是
+  `invalid RTP packet received` → `received RTCP packet`.
+  1.24.13 源码同样有这条 fallback.
+- **发送 mux**: `rtpbin.send_rtp_src_N` + `send_rtcp_src_N` 接通用
+  `funnel`, 再进一个 `udpsink`/`nicesink`; 对端能收到 SR. **不要用
+  `rtpfunnel`**: 它只接受 RTP, 会把 RTCP request pad 释放掉, 对端收不到 SR.
+- **NTP 对齐**: `rtpbin ntp-sync=true` 下, 收到 SR+SDES 会触发
+  `gst_rtp_bin_associate` 并写入 `ts-offset`. 但 mux 接收时还必须请求一个
+  `recv_rtcp_sink_N` pad (可接空源/`fakesink`), 否则 `rtpbin` 不建立
+  `sync_src` 路径, SR 只更新统计、不做音画对齐. 空源会报
+  `Got data flow before segment event`; 不影响 `ts-offset`, 但正式实现
+  最好补一个 segment 事件或接一个安静的 RTCP 源.
+- **PLI/FIR**: 在同一个 `rtpbin` session 里, PLI 从 `recv_rtcp_sink` 进入后,
+  `rtpsession` 会向上游发 `GstForceKeyUnit`; `x264enc` 实测输出关键帧.
+  发送和接收分属两个 pipeline 时, 这个事件没有去处.
 
 ## 6. 附: 视频帧交给 Slint 上屏的拷贝次数
 

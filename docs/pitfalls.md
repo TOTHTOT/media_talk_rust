@@ -514,6 +514,13 @@ latch 未过期可能仍不通, 稍候重拨自愈; 反复 0 包时先看日志�
 `audio_tap` 回调并不能解决问题; 若坚持自定义调度, 必须同时取得两路样本
 的 PTS 并统一安排播放. README 已知问题第 12 项在此项完成前保持未勾选.
 
+**2026-12 实测**: `rtpbin` 本身能接收 RTP/RTCP 混流 (RTCP 从
+`recv_rtp_sink` 进入, `rtpsession` 自动识别), 不需要自己拆包. 但要让
+SR 参与 NTP 对齐, 还必须请求一个空的 `recv_rtcp_sink` pad, 否则
+`rtpbin` 不建立 `sync_src` 路径. 发送 mux 用通用 `funnel`, 不要用
+`rtpfunnel` (只收 RTP, 会释放 RTCP pad). 详见
+[av-sync.md](av-sync.md) 5.7.
+
 完整机制 (`render_time` 推导、各 sink 的 sync 现状、rtpbin 接线与前提)
 见 [av-sync.md](av-sync.md).
 

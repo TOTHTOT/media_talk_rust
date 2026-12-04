@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-04
+goal: 让手机默认 offer、桌面 Linphone mux 和 PBX 纯 RTP 都能建立媒体, 并用 rtpbin 完成音画同步与关键帧反馈
