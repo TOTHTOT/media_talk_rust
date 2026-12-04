@@ -402,3 +402,30 @@ msgstr "Apply & Reconnect"
 msgid "修改服务器/账号后点击"
 msgstr "Tap after changing server/account"
 
+msgid "添加联系人"
+msgstr "Add contact"
+
+msgid "编辑联系人"
+msgstr "Edit contact"
+
+msgid "搜索联系人"
+msgstr "Search contacts"
+
+msgid "搜索姓名或 SIP ID"
+msgstr "Search name or SIP ID"
+
+msgid "可以填号码或 SIP 地址"
+msgstr "Number or SIP address"
+
+msgid "未找到联系人"
+msgstr "No contacts found"
+
+msgid "编辑"
+msgstr "Edit"
+
+msgid "删除"
+msgstr "Delete"
+
+msgid "关闭"
+msgstr "Close"
+

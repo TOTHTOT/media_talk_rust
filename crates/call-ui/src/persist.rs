@@ -70,6 +70,16 @@ pub(crate) fn drain_unsaved(app: &bridge::SharedApp, store: &Store) {
 pub(crate) fn wire_contacts(ui: &MainWindow, store: &Rc<Store>) {
     props::refresh_contacts(ui, store);
     {
+        // 搜索词是 UI 状态, 这里只按它重刷过滤后的列表; 不写库.
+        let (store, weak) = (store.clone(), ui.as_weak());
+        ui.on_search_contacts(move |query| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_contact_query(query);
+                props::refresh_contacts(&ui, &store);
+            }
+        });
+    }
+    {
         let (store, weak) = (store.clone(), ui.as_weak());
         ui.on_add_contact(move |name, number| {
             if let Err(e) = store.add_contact(&name, &number) {

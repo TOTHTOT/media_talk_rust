@@ -396,3 +396,30 @@ msgstr ""
 msgid "修改服务器/账号后点击"
 msgstr ""
 
+msgid "添加联系人"
+msgstr ""
+
+msgid "编辑联系人"
+msgstr ""
+
+msgid "搜索联系人"
+msgstr ""
+
+msgid "搜索姓名或 SIP ID"
+msgstr ""
+
+msgid "可以填号码或 SIP 地址"
+msgstr ""
+
+msgid "未找到联系人"
+msgstr ""
+
+msgid "编辑"
+msgstr ""
+
+msgid "删除"
+msgstr ""
+
+msgid "关闭"
+msgstr ""
+

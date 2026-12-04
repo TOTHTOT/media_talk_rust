@@ -1,4 +1,4 @@
-// 拨号页左侧通讯录卡: 添加/编辑表单 + 联系人列表 (数据落 SQLite, 回调透传 Rust)
+// 拨号页左侧通讯录卡: 搜索 + 列表 + 图标添加 (数据落 SQLite, 回调透传 Rust)
 // 卡片用 Kit 主题令牌; 列表行用 KitPressable/KitAvatar/KitIconButton.
 import {
     AvatarSize,
@@ -6,14 +6,13 @@ import {
     ControlSize,
     ControlWidth,
     KitAvatar,
-    KitButton,
     KitDivider,
     KitIconButton,
     KitMetrics,
     KitPressable,
     KitScrollArea,
+    KitSearchField,
     KitSurface,
-    KitTextField,
     KitTheme,
     KitThemeContext,
     LayoutSpace,
@@ -25,12 +24,20 @@ import { ContactEntry } from "../components.slint";
 
 export component ContactsCard inherits Rectangle {
     property <KitTheme> theme: KitThemeContext.current;
+    // Rust 侧按当前搜索词过滤后再下发, 列表本身不再筛选.
     in property <[ContactEntry]> contacts: [];
-    callback add-contact(string, string); // name, number
-    callback update-contact(int, string, string); // id, name, number
+    in-out property <string> query: "";
+    callback add-requested();
+    callback edit-requested(int, string, string); // id, name, number
     callback delete-contact(int); // id
     callback pick-number(string); // 点列表行, 把号码交给拨号盘
     callback dial(string); // 行内电话图标快捷拨打
+    callback search-contacts(string);
+
+    // 弹窗关闭后把焦点还给添加按钮 (键盘/读屏用户).
+    public function focus-add() {
+        add-button.take-focus();
+    }
 
     background: transparent;
 
@@ -45,73 +52,45 @@ export component ContactsCard inherits Rectangle {
         gap: LayoutSpace.none;
     }
 
-    // 编辑态: -1=新增, 否则为正在编辑的联系人 id
-    property <int> editing-id: -1;
-    function clear-form() {
-        name-input.text = "";
-        number-input.text = "";
-        root.editing-id = -1;
-    }
-
     VerticalLayout {
-        // 撑满卡片: 否则布局按内容 preferred-width 走, KitTextField 会随
-        // 输入文本变长而把整张卡撑宽.
+        // 撑满卡片: 列表用 stretch 吃掉剩余高度, 不再被常驻表单压缩.
         width: 100%;
         height: 100%;
         padding: root.theme.spacing.unit * 5;
         spacing: root.theme.spacing.unit * 3;
-        // 表单固定高度, 列表 KitScrollArea vertical-stretch: 1 吃掉剩余
-        // 高度; 用 stretch 而不是 start, 否则列表只拿到 preferred 高度.
         alignment: stretch;
-
-        Text {
-            vertical-stretch: 0;
-            text: @tr("通讯录");
-            color: root.theme.text-primary;
-            font-family: root.theme.typography.family;
-            font-size: KitMetrics.font-size(root.theme, TypographyRole.subtitle);
-            font-weight: root.theme.typography.weight-semibold;
-        }
-
-        // 添加/编辑表单 (编辑时点列表行的铅笔载入). KitTextField 聚焦弹屏幕键盘
-        name-input := KitTextField {
-            clearable: true;
-            width: 100%;
-            min-width: 0;
-            label: @tr("姓名");
-        }
-
-        number-input := KitTextField {
-            clearable: true;
-            width: 100%;
-            min-width: 0;
-            label: @tr("号码");
-        }
 
         HorizontalLayout {
             vertical-stretch: 0;
             spacing: root.theme.spacing.unit * 2;
-            alignment: start;
+            cross-axis-alignment: center;
 
-            KitButton {
-                text: root.editing-id < 0 ? @tr("添加") : @tr("保存");
+            Text {
+                horizontal-stretch: 1;
+                text: @tr("通讯录");
+                color: root.theme.text-primary;
+                font-family: root.theme.typography.family;
+                font-size: KitMetrics.font-size(root.theme, TypographyRole.subtitle);
+                font-weight: root.theme.typography.weight-semibold;
+            }
+
+            add-button := KitIconButton {
+                glyph: LucideIcons.user-plus();
+                accessible-name: @tr("添加联系人");
                 intent: ButtonIntent.primary;
-                disabled: name-input.text == "" || number-input.text == "";
-                activated => {
-                    if (root.editing-id < 0) {
-                        root.add-contact(name-input.text, number-input.text);
-                    } else {
-                        root.update-contact(root.editing-id, name-input.text, number-input.text);
-                    }
-                    root.clear-form();
-                }
+                control-size: ControlSize.medium;
+                activated => { root.add-requested(); }
             }
+        }
 
-            if root.editing-id >= 0: KitButton {
-                text: @tr("取消");
-                intent: ButtonIntent.outline;
-                activated => { root.clear-form(); }
-            }
+        // 搜索姓名或 SIP ID; 输入变化交给 Rust 过滤, 卡片只负责呈现.
+        search-field := KitSearchField {
+            width: 100%;
+            min-width: 0;
+            accessible-name: @tr("搜索联系人");
+            placeholder: @tr("搜索姓名或 SIP ID");
+            text <=> root.query;
+            changed text => { root.search-contacts(search-field.text); }
         }
 
         KitDivider {
@@ -120,7 +99,7 @@ export component ContactsCard inherits Rectangle {
 
         if root.contacts.length == 0: Text {
             vertical-stretch: 1;
-            text: @tr("暂无联系人");
+            text: root.query == "" ? @tr("暂无联系人") : @tr("未找到联系人");
             color: root.theme.text-secondary;
             font-family: root.theme.typography.family;
             font-size: KitMetrics.font-size(root.theme, TypographyRole.body);
@@ -129,8 +108,7 @@ export component ContactsCard inherits Rectangle {
         }
 
         if root.contacts.length > 0: KitScrollArea {
-            // 列表用 stretch 吃掉卡片剩余高度; 上方表单会随编辑态增减,
-            // 不能像 RecentCalls 那样用 root.height 减固定常量.
+            // 列表用 stretch 吃掉卡片剩余高度.
             vertical-stretch: 1;
             // 滚动条改为浮层: 默认布局会给右侧滚动条留 gutter,
             // hover 背景只铺到 gutter 前, 看起来像没盖满整行.
@@ -208,23 +186,25 @@ export component ContactsCard inherits Rectangle {
                             }
                         }
 
+                        // 行内动作改 compact, 给姓名多留宽度; 翻找/搜索是主场景.
                         KitIconButton {
+                            control-size: ControlSize.compact;
                             glyph: LucideIcons.phone();
                             accessible-name: @tr("拨打") + " " + c.name;
                             activated => { root.dial(c.number); }
                         }
 
                         KitIconButton {
+                            control-size: ControlSize.compact;
                             glyph: LucideIcons.pencil();
                             accessible-name: @tr("编辑") + " " + c.name;
                             activated => {
-                                root.editing-id = c.id;
-                                name-input.text = c.name;
-                                number-input.text = c.number;
+                                root.edit-requested(c.id, c.name, c.number);
                             }
                         }
 
                         KitIconButton {
+                            control-size: ControlSize.compact;
                             glyph: LucideIcons.trash();
                             accessible-name: @tr("删除") + " " + c.name;
                             activated => { root.delete-contact(c.id); }

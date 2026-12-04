@@ -89,6 +89,8 @@ export component MainWindow inherits Window {
     in-out property <bool> sip-ice-enabled: false;
     in property <[CallLogEntry]> call-log: [];
     in property <[ContactEntry]> contacts: [];
+    // 通讯录搜索词: 页面搜索框写入, Rust 过滤后回刷 contacts.
+    in-out property <string> contact-query: "";
     in property <[CameraEntry]> cameras: [];
     // 摄像头操作忙标志 (搜索中/拉 profile 中), 对话框里转菊花文案
     in property <bool> camera-busy: false;
@@ -141,6 +143,7 @@ export component MainWindow inherits Window {
     callback add-contact(string, string);
     callback update-contact(int, string, string);
     callback delete-contact(int);
+    callback search-contacts(string);
     // 摄像头管理 (设置页): 手动添加/删除/ONVIF 搜索/拉 profile/保存搜索到的设备
     callback add-camera(string, string, string, string); // name, uri, user, pass
     callback delete-camera(int);
@@ -384,12 +387,14 @@ export component MainWindow inherits Window {
             if root.phase == 0 && root.page == 1: DialPage {
                 contacts: root.contacts;
                 number-text <=> root.dial-number;
+                contact-query <=> root.contact-query;
                 back => { root.page = 0; }
                 dial(num) => { root.dial(num); }
                 backspace => { root.dial-backspace(); }
                 add-contact(name, num) => { root.add-contact(name, num); }
                 update-contact(id, name, num) => { root.update-contact(id, name, num); }
                 delete-contact(id) => { root.delete-contact(id); }
+                search-contacts(query) => { root.search-contacts(query); }
             }
 
             // 设置页

@@ -78,12 +78,15 @@ pub(crate) fn start_clock_timer(ui: &MainWindow) -> slint::Timer {
     timer
 }
 
-/// 从 SQLite 全量刷新通讯录到 slint 属性 (数据量小, 每次变更后整体重刷)
+/// 从 SQLite 全量刷新通讯录到 slint 属性 (数据量小, 每次变更后整体重刷).
+/// 按当前搜索词过滤: 姓名或 SIP ID 包含即命中, 不区分大小写.
 pub(crate) fn refresh_contacts(ui: &MainWindow, store: &store::Store) {
     match store.contacts() {
         Ok(list) => {
+            let query = ui.get_contact_query();
             let entries: Vec<ContactEntry> = list
                 .iter()
+                .filter(|c| contact_matches(&c.name, &c.number, query.as_str()))
                 .map(|c| ContactEntry {
                     id: c.id as i32,
                     name: c.name.as_str().into(),
@@ -94,6 +97,14 @@ pub(crate) fn refresh_contacts(ui: &MainWindow, store: &store::Store) {
         }
         Err(e) => error!(err = %e, "load contacts failed"),
     }
+}
+
+/// 联系人是否匹配搜索词; 空查询返回 true, 否则姓名或号码包含查询词.
+fn contact_matches(name: &str, number: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || name.to_lowercase().contains(&query)
+        || number.to_lowercase().contains(&query)
 }
 
 /// 从 SQLite 全量刷新摄像头列表到 slint 属性 (同 refresh_contacts 模式)
@@ -150,5 +161,18 @@ pub(crate) fn record_to_row(r: &app::CallRecord) -> store::CallRecordRow {
         peer: r.peer.clone(),
         time: r.time.clone(),
         duration_secs: r.duration_secs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contact_matches;
+
+    #[test]
+    fn contact_matches_name_or_number_case_insensitively() {
+        assert!(contact_matches("门口机", "1002", ""));
+        assert!(contact_matches("Door", "1002", "do"));
+        assert!(contact_matches("门口机", "1002", "100"));
+        assert!(!contact_matches("门口机", "1002", "200"));
     }
 }
