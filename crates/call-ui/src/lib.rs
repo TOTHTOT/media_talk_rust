@@ -302,6 +302,16 @@ pub fn smoke() -> anyhow::Result<()> {
             ui.set_phase(app::Phase::Outgoing as i32);
         }
     });
+    let weak = ui.as_weak();
+    ui.on_dial_backspace(move || {
+        // 冒烟入口没有 SIP 状态机, 只演示号码栏的退格.
+        if let Some(ui) = weak.upgrade() {
+            let mut number = ui.get_dial_number().to_string();
+            if number.pop().is_some() {
+                ui.set_dial_number(number.as_str().into());
+            }
+        }
+    });
     ui.on_hangup(move || {});
     ui.on_accept_call(move || {});
     ui.on_reject_call(move || {});

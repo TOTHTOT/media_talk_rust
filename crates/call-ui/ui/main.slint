@@ -104,7 +104,10 @@ export component MainWindow inherits Window {
     // 自动休眠时间 (秒, 0 = 永不)
     // 自动休眠: 选项下标 (语义见 GeneralSettingsCard.sleep-timeout-index)
     in-out property <int> sleep-timeout-index: 2;
+    // 拨号页号码: 拨号盘逐键写入, 退格由 Rust 截掉最后一个字符.
+    in-out property <string> dial-number: "";
     callback dial(string);
+    callback dial-backspace();
     callback accept-call();
     callback reject-call();
     callback hangup();
@@ -380,8 +383,10 @@ export component MainWindow inherits Window {
             // 拨号页
             if root.phase == 0 && root.page == 1: DialPage {
                 contacts: root.contacts;
+                number-text <=> root.dial-number;
                 back => { root.page = 0; }
                 dial(num) => { root.dial(num); }
+                backspace => { root.dial-backspace(); }
                 add-contact(name, num) => { root.add-contact(name, num); }
                 update-contact(id, name, num) => { root.update-contact(id, name, num); }
                 delete-contact(id) => { root.delete-contact(id); }

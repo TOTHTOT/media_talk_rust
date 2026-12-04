@@ -12,6 +12,9 @@ fn main() {
     let config = slint_kit_build::config()
         .with_bundled_translations("lang")
         // 不用默认 msgctxt (组件名), po 里不写 context, 同串合并翻译
-        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None)
+        // 无头 UI 测试的 ElementHandle 需要 Slint 生成调试元数据;
+        // release 包不启用, 避免体积和源码信息泄漏.
+        .with_debug_info(cfg!(debug_assertions));
     slint_kit_build::compile_with_config("ui/main.slint", config).expect("slint compile failed");
 }

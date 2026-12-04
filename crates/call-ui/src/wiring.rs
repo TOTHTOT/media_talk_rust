@@ -84,6 +84,18 @@ pub(crate) fn wire_callbacks(
         });
     }
     {
+        // 拨号盘退格: 号码是纯 UI 状态, 截掉最后一个字符后写回, 不进状态机.
+        let weak = ui.as_weak();
+        ui.on_dial_backspace(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut number = ui.get_dial_number().to_string();
+                if number.pop().is_some() {
+                    ui.set_dial_number(number.as_str().into());
+                }
+            }
+        });
+    }
+    {
         let (app, cmd_tx, weak, monitor) =
             (app.clone(), cmd_tx.clone(), ui.as_weak(), monitor.clone());
         ui.on_accept_call(move || {

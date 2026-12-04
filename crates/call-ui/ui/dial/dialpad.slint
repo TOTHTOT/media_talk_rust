@@ -1,173 +1,214 @@
-// 拨号盘: 号码展示 + 3x4 键盘 + 清除/拨打
-// 按钮不写死尺寸, 用 stretch 随可用空间放大 (触屏好按)
+// 拨号盘: 号码栏 (含退格) + 3x4 键盘 (最后一行 ". 0 拨打")
+// 键盘行垂直拉伸, 吃满卡片高度; 号码栏不是 TextInput, 避免聚焦唤起屏幕键盘.
 import {
     ButtonIntent,
     ControlSize,
     ControlWidth,
     KitButton,
-    KitCard,
+    KitIcon,
+    KitIconButton,
     KitMetrics,
+    KitPressable,
     KitSurface,
+    KitTheme,
     KitThemeContext,
     LayoutSpace,
-    SurfaceBorder,
     SurfaceLevel,
     TypographyRole,
 } from "@kit";
+import { LucideIcons } from "@kit-icons/all.slint";
 
-export component Dialpad inherits KitCard {
-    // 号码双向透出: 通讯录点行填号走这里
+// 数字键: 统一拉伸和字号, 只把键值和回调留给调用点.
+component DigitKey inherits KitButton {
+    in property <string> value;
+    callback digit-pressed(string);
+
+    horizontal-stretch: 1;
+    control-width: ControlWidth.fill;
+    height: 100%;
+    max-height: 100000px;
+    // 自然宽度归零, 让三列平分行宽; 否则 "." 和拨打键会被内容宽度带偏.
+    min-width: 0;
+    preferred-width: 0;
+    control-size: ControlSize.comfortable;
+    text-size: KitMetrics.font-size(root.theme, TypographyRole.title);
+    text: root.value;
+    activated => { root.digit-pressed(root.value); }
+}
+
+// 拨打键: 主色块 + 居中电话图标; 整个键位都是触控区, 图标随键位缩放.
+component CallKey inherits KitPressable {
+    horizontal-stretch: 1;
+    control-width: ControlWidth.fill;
+    height: 100%;
+    max-height: 100000px;
+    min-width: 0;
+    preferred-width: 0;
+    intent: ButtonIntent.primary;
+
+    private property <length> glyph-size: min(root.width, root.height) * 0.42;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        cross-axis-alignment: center;
+
+        KitIcon {
+            width: root.glyph-size;
+            height: root.glyph-size;
+            glyph: LucideIcons.phone();
+            ink: root.disabled ? root.recipe.disabled-foreground : root.recipe.foreground;
+        }
+    }
+}
+
+export component Dialpad inherits Rectangle {
+    property <KitTheme> theme: KitThemeContext.current;
+    // 号码双向透出: 通讯录点行填号走这里; 退格由 Rust 侧持有同一属性.
     in-out property <string> number-text: "";
 
     callback dial(string);
+    callback backspace();
 
+    background: transparent;
     vertical-stretch: 1;
 
-    VerticalLayout {
-        spacing: KitThemeContext.current.spacing.unit * 4;
+    // 卡片表面交给 KitSurface; 根 Rectangle 只负责占满父布局.
+    KitSurface {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        theme: root.theme;
+        inset: LayoutSpace.none;
+        gap: LayoutSpace.none;
+    }
 
-        // 号码展示 (非输入框): 拨号盘自带数字键盘, 做成可聚焦输入框反而会
-        // 唤起屏幕键盘遮挡拨号盘 (方案 D 下任何 TextInput 聚焦都弹键盘).
-        // 视觉上照旧: 下划线 + 占位提示, 内容由下方按键写入.
+    VerticalLayout {
+        // 撑满卡片: 四行键盘用 stretch 分配剩余高度, 不再在底部留白.
+        width: 100%;
+        height: 100%;
+        padding: root.theme.spacing.unit * 5;
+        spacing: root.theme.spacing.unit * 3;
+        alignment: stretch;
+
+        // 号码栏: 展示 + 退格; 拨号盘自身就是键盘, 不唤起屏幕键盘.
         KitSurface {
-            height: max(
-                KitThemeContext.current.spacing.unit * 12,
-                KitMetrics.control-height(KitThemeContext.current, ControlSize.comfortable)
-                    + KitThemeContext.current.spacing.unit * 2
-            );
+            vertical-stretch: 0;
+            height: KitMetrics.control-height(root.theme, ControlSize.comfortable)
+                + root.theme.spacing.unit * 6;
             level: SurfaceLevel.inset;
             inset: LayoutSpace.compact;
+            gap: LayoutSpace.none;
 
-            Text {
+            HorizontalLayout {
                 width: 100%;
                 height: 100%;
-                text: root.number-text != "" ? root.number-text : @tr("输入号码");
-                color: root.number-text != ""
-                    ? KitThemeContext.current.text-primary
-                    : KitThemeContext.current.placeholder;
-                font-family: KitThemeContext.current.typography.family;
-                font-size: KitMetrics.font-size(KitThemeContext.current, TypographyRole.control);
-                vertical-alignment: center;
-                overflow: elide;
+                spacing: root.theme.spacing.unit * 2;
+                cross-axis-alignment: center;
+
+                Text {
+                    horizontal-stretch: 1;
+                    height: 100%;
+                    text: root.number-text != "" ? root.number-text : @tr("输入号码或 IP");
+                    color: root.number-text != ""
+                        ? root.theme.text-primary
+                        : root.theme.placeholder;
+                    font-family: root.theme.typography.family;
+                    font-size: KitMetrics.font-size(root.theme, TypographyRole.title);
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                KitIconButton {
+                    glyph: LucideIcons.delete();
+                    accessible-name: @tr("删除");
+                    control-size: ControlSize.comfortable;
+                    disabled: root.number-text == "";
+                    activated => { root.backspace(); }
+                }
             }
         }
 
         HorizontalLayout {
-            spacing: KitThemeContext.current.spacing.unit * 3;
+            vertical-stretch: 1;
+            spacing: root.theme.spacing.unit * 3;
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "1";
-                activated => { root.number-text += "1"; }
+            DigitKey {
+                value: "1";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "2";
-                activated => { root.number-text += "2"; }
+            DigitKey {
+                value: "2";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "3";
-                activated => { root.number-text += "3"; }
+            DigitKey {
+                value: "3";
+                digit-pressed(v) => { root.number-text += v; }
             }
         }
 
         HorizontalLayout {
-            spacing: KitThemeContext.current.spacing.unit * 3;
+            vertical-stretch: 1;
+            spacing: root.theme.spacing.unit * 3;
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "4";
-                activated => { root.number-text += "4"; }
+            DigitKey {
+                value: "4";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "5";
-                activated => { root.number-text += "5"; }
+            DigitKey {
+                value: "5";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "6";
-                activated => { root.number-text += "6"; }
+            DigitKey {
+                value: "6";
+                digit-pressed(v) => { root.number-text += v; }
             }
         }
 
         HorizontalLayout {
-            spacing: KitThemeContext.current.spacing.unit * 3;
+            vertical-stretch: 1;
+            spacing: root.theme.spacing.unit * 3;
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "7";
-                activated => { root.number-text += "7"; }
+            DigitKey {
+                value: "7";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "8";
-                activated => { root.number-text += "8"; }
+            DigitKey {
+                value: "8";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "9";
-                activated => { root.number-text += "9"; }
+            DigitKey {
+                value: "9";
+                digit-pressed(v) => { root.number-text += v; }
             }
         }
 
         HorizontalLayout {
-            spacing: KitThemeContext.current.spacing.unit * 3;
+            vertical-stretch: 1;
+            spacing: root.theme.spacing.unit * 3;
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "*";
-                activated => { root.number-text += "*"; }
+            // 左下角 "." 取代原来的 "*", 方便直接输入 IP 地址.
+            DigitKey {
+                value: ".";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "0";
-                activated => { root.number-text += "0"; }
+            DigitKey {
+                value: "0";
+                digit-pressed(v) => { root.number-text += v; }
             }
 
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                text: "#";
-                activated => { root.number-text += "#"; }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: KitThemeContext.current.spacing.unit * 4;
-
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                intent: ButtonIntent.outline;
-                text: @tr("清除");
-                activated => { root.number-text = ""; }
-            }
-
-            KitButton {
-                horizontal-stretch: 1;
-                control-width: ControlWidth.fill;
-                intent: ButtonIntent.primary;
-                text: @tr("拨打");
+            // 右下角原来的 "#" 改为拨打图标, 电话号码为空时禁用.
+            CallKey {
+                accessible-name: @tr("拨打");
                 disabled: root.number-text == "";
                 activated => { root.dial(root.number-text); }
             }
