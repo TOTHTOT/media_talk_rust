@@ -84,7 +84,13 @@ fn contacts_search_add_and_edit_are_headless() {
     press(&ui, "添加联系人");
     slint::platform::update_timers_and_animations();
     let name_field = find_field(&ui, "姓名");
+    let name_y = name_field.absolute_position().y;
     name_field.set_accessible_value("测试联系人");
+    let name_y_after = find_field(&ui, "姓名").absolute_position().y;
+    assert!(
+        (name_y_after - name_y).abs() < 0.5,
+        "name field is above the keyboard; content must not lift ({name_y} -> {name_y_after})"
+    );
     let sip_field = find_field(&ui, "SIP ID");
     sip_field.set_accessible_value("1003");
     assert_eq!(

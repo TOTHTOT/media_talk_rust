@@ -318,11 +318,12 @@ export component MainWindow inherits Window {
         KitThemeContext.current.focus.offset = 0px;
         KitThemeContext.current.focus.color = transparent;
         // 键盘几何: 顶边在窗口 55% 处, 最大抬升 45% 窗口高.
-        KeyboardCtx.keyboard-top = root.height * 55% - 24px;
+        // keyboard-top 存真实顶边; 各 update-lift 自己加 24px 安全间距.
+        KeyboardCtx.keyboard-top = root.height * 55%;
         KeyboardCtx.lift-max = root.height * 45%;
     }
     changed height => {
-        KeyboardCtx.keyboard-top = root.height * 55% - 24px;
+        KeyboardCtx.keyboard-top = root.height * 55%;
         KeyboardCtx.lift-max = root.height * 45%;
     }
     background: KitThemeContext.current.canvas;
