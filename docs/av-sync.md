@@ -317,6 +317,9 @@ sequenceDiagram
 未落地: 普通 RTP `rtp_send` 还没有接 rtpbin (ICE 发送已接); 主动 PLI
 (丢包触发) 与 PLI/FIR 统计仍未做. 板上 1.24.13 复核见 tasks 0.11.
 
+完整实现流程（模块、时序、测试证据、review 顺序）见
+[sip-ice-media-transport.md](sip-ice-media-transport.md).
+
 ## 6. 附: 视频帧交给 Slint 上屏的拷贝次数
 
 `video-frame` 是 `MainWindow` 上的 `in property <image>`
