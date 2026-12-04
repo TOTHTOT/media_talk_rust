@@ -143,7 +143,8 @@ AppState::on_event → Notice(CameraConnectFailed) → toast
 
 - `crates/call-ui/src/app.rs` — 状态机 + `Notice`/`UiEvent` 定义
 - `crates/call-ui/src/bridge.rs` — 命令通道工厂 + `UiHandle`
-- `crates/call-ui/src/wiring.rs` — UI 回调装配
+- `crates/call-ui/src/misc/wiring.rs` — UI 回调装配
+- `crates/call-ui/src/misc/` — 屏幕/视频/天气工具
 - `crates/call-ui/src/props.rs` — 状态 → slint 属性同步
 - `crates/call-ui/src/session/` — SIP worker（worker/incoming/outgoing/call_loop）
 - `crates/call-ui/ui/main.slint` — `notify` 回调、toast 队列

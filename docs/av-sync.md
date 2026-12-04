@@ -285,10 +285,10 @@ flowchart TD
 | ---------------------------------------- | ----------------------------------- | --------------- |
 | 解码后转 RGBA (含可选 `videoscale` 限宽) | GStreamer `videoconvert`            | ✅ 全帧         |
 | appsink 取帧                             | `rtp_recv/receiver.rs:327-347`      | ❌ refcount/map |
-| 回调控件                                 | `crates/call-ui/src/video.rs:16-49` | ❌              |
-| 逐行拷入 `SharedPixelBuffer`             | `video.rs:34-39`                    | ✅ 全帧         |
-| `invoke_from_event_loop`                 | `video.rs:43`                       | ❌ 指针移动     |
-| `Image::from_rgba8` / `set_video_frame`  | `video.rs:45`                       | ❌ 句柄         |
+| 回调控件                                 | `crates/call-ui/src/misc/video.rs:16-49` | ❌              |
+| 逐行拷入 `SharedPixelBuffer`             | `misc/video.rs:34-39`                    | ✅ 全帧         |
+| `invoke_from_event_loop`                 | `misc/video.rs:43`                       | ❌ 指针移动     |
+| `Image::from_rgba8` / `set_video_frame`  | `misc/video.rs:45`                       | ❌ 句柄         |
 | 渲染器上传纹理                           | femtovg                             | ✅ CPU → GPU    |
 
 逐行拷贝必须存在的原因: `RawVideoFrame.data` 是借用 (生命周期到回调结束),
@@ -314,6 +314,6 @@ GStreamer 侧 `glupload` 出纹理并与 Slint 共享 GL context; 当前未采�
 | `crates/call-ui/src/media/mod.rs`           | `start_receiver`: 把协商结果组装成 `RtpRecvConfig`        |
 | `crates/call-ui/src/session/types.rs`       | `RecvSockets` / `bind_recv_sockets`: RTP 对称 socket 绑定 |
 | `crates/call-ui/src/session/ice.rs`         | SDP answer 的 `a=mid` / `a=rtcp-mux` 镜像                 |
-| `crates/call-ui/src/video.rs`               | 帧 → `SharedPixelBuffer` → Slint 属性                     |
+| `crates/call-ui/src/misc/video.rs`               | 帧 → `SharedPixelBuffer` → Slint 属性                     |
 | `crates/call-ui/ui/main.slint`              | `video-frame` 属性与页面下发                              |
 | `docs/pitfalls.md`                          | 已有的同步待办与 ICE/RTCP 踩坑记录                        |

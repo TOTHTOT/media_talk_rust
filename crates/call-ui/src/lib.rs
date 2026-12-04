@@ -1,8 +1,8 @@
 //! 通话 GUI: Slint 三态界面 (拨号/来电/通话中), SIP 信令在后台线程.
 //! 本文件只做编排 (run/smoke); 各职责在子模块:
-//! app=状态机, bridge=UI↔worker 桥, props=状态→属性, wiring=回调装配,
-//! keyboard=屏幕键盘引擎/控制器与属性回写, persist=SQLite 装配, session=SIP worker,
-//! store=库, video=视频帧, weather=天气拉取 (Open-Meteo)
+//! app=状态机, bridge=UI↔worker 桥, props=状态→属性,
+//! misc=屏幕/视频/天气/回调装配, keyboard=屏幕键盘引擎/控制器与属性回写,
+//! persist=SQLite 装配, session=SIP worker, store=库
 slint::include_modules!();
 
 pub mod app;
@@ -11,17 +11,16 @@ mod camera;
 mod ice;
 mod keyboard;
 mod media;
+mod misc;
 mod persist;
 mod props;
-mod screen;
 pub mod session;
 pub mod sip_settings;
 pub mod store;
-pub mod video;
-mod weather;
-mod wiring;
 use anyhow::Context as _;
 pub use app::Phase;
+pub use misc::video;
+pub(crate) use misc::{screen, weather, wiring};
 pub use session::{GuiSipConfig, GuiSipOverrides};
 use slint::ComponentHandle as _;
 use slint::platform::{Key, WindowEvent};

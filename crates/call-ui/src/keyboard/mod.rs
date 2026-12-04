@@ -5,7 +5,7 @@
 //! KbTextField 监听属性拍振完成.
 //!
 //! 方案 D 后焦点语义只剩布尔: slint 官方 TextInputInterface.text-input-focused
-//! 镜像 (wiring::wire_keyboard) 驱动 "有无聚焦框" — 逐字段 ID 登记随显隐/路由
+//! 镜像 (misc::wiring::wire_keyboard) 驱动 "有无聚焦框" — 逐字段 ID 登记随显隐/路由
 //! 简化整体移除 (身份曾服务路由守卫, 现路由只问有无).
 //!
 //! 无聚焦输入框时丢弃上屏/删框指令 (没有输入框不该上屏), 但保留预编辑与
