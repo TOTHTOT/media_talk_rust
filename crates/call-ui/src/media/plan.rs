@@ -164,6 +164,7 @@ mod tests {
                     fmtp: None,
                 })
                 .collect(),
+            transport: Default::default(),
         }
     }
 

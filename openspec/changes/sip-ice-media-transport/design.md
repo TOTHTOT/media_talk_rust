@@ -215,7 +215,6 @@ flowchart LR
 
 ```rust
 struct TransportSpec {
-    media: MediaKind,          // audio/video
     mid: Option<String>,
     rtcp_mux: bool,
     rtcp_port: Option<u16>,    // 非 mux 时 answer 的 a=rtcp
@@ -224,6 +223,18 @@ struct TransportSpec {
     ssrc: Vec<u32>,            // BUNDLE/多 SSRC 时可选
 }
 ```
+
+已落地（2026-12-04，Phase 1）：
+
+- `ipcam-sip/src/sdp.rs` 的 `TransportSpec` 已按 m-line 解析/生成；
+  `OfferMedia` / `PeerMedia` 各带一个 `transport`，不再有全局 `rtcp_mux`。
+- 已覆盖 fixture：手机默认（非 mux + `a=rtcp`）、桌面 Bundle（mux + mid +
+  group + rtcp-fb）、真实 1002（PCMU + 非 mux `a=rtcp`）、mux-no-ICE、
+  混合 m-line（`call-ui` mirror 测试）。
+- `call-ui` 的 `mirror_offer_transport_attrs` 已改成按 m-line 镜像
+  `a=mid` / `a=rtcp-mux`；混合 offer 只给 audio 回 mux。
+- 仍未接：answer 的本地 `a=rtcp:<port>`（等 Phase A 的 RTCP 端口）、
+  component 2 候选注入（Phase A）、真 BUNDLE 的 answer group（Phase F）。
 
 规则：
 

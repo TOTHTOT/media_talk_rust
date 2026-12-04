@@ -257,6 +257,60 @@ pub(crate) fn rtpmap_attribute(
 }
 
 /// answer 里协商出的对端媒体信息 -- 拿到它就能往这个地址发/收 RTP.
+/// 一条 m-line 的传输属性 (与编码协商分开).
+///
+/// `rtcp_mux=false` 且 `rtcp_port=Some(_)` 是手机/门口机默认的非 mux
+/// 形态; `rtcp_mux=true` 时 RTCP 与 RTP 共用 component/端口.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransportSpec {
+    pub mid: Option<String>,
+    pub rtcp_mux: bool,
+    pub rtcp_port: Option<u16>,
+    pub rtcp_fb: Vec<RtcpFeedback>,
+    pub ssrc: Vec<u32>,
+    /// 该 m-line 属于哪个 BUNDLE group (当前只认 "BUNDLE").
+    pub bundle_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtcpFeedback {
+    pub payload_type: u8,
+    /// 反馈类型原文, 如 "nack pli" / "ccm fir".
+    pub feedback: String,
+}
+
+impl TransportSpec {
+    /// 把传输属性追加到一条 MediaDescription; answer 生成时调用.
+    pub fn apply_to(&self, media: &mut MediaDescription) {
+        if let Some(mid) = &self.mid {
+            media
+                .attributes
+                .push(Attribute::Other("mid".into(), Some(mid.clone())));
+        }
+        if self.rtcp_mux {
+            media
+                .attributes
+                .push(Attribute::Other("rtcp-mux".into(), None));
+        }
+        if let Some(port) = self.rtcp_port {
+            media
+                .attributes
+                .push(Attribute::Other("rtcp".into(), Some(port.to_string())));
+        }
+        for fb in &self.rtcp_fb {
+            media.attributes.push(Attribute::Other(
+                "rtcp-fb".into(),
+                Some(format!("{} {}", fb.payload_type, fb.feedback)),
+            ));
+        }
+        for ssrc in &self.ssrc {
+            media
+                .attributes
+                .push(Attribute::Other("ssrc".into(), Some(ssrc.to_string())));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerMedia {
     pub addr: SocketAddr,
@@ -265,6 +319,7 @@ pub struct PeerMedia {
     /// answer 选中编码的 a=fmtp 参数 (不含 pt 前缀). H264 的
     /// profile-level-id 在这, 发送端可用它推对端解码上限
     pub fmtp: Option<String>,
+    pub transport: TransportSpec,
 }
 
 /// offer 里声明的一个候选编码 (pt + 编码名 + 时钟 + 参数 + fmtp).
@@ -295,6 +350,7 @@ pub struct OfferMedia {
     pub addr: IpAddr,
     pub port: u16,
     pub codecs: Vec<OfferCodec>,
+    pub transport: TransportSpec,
 }
 
 /// offer 解析结果.
@@ -324,7 +380,7 @@ pub fn parse_answer(body: &[u8]) -> Result<PeerMedia> {
         .media_descriptions
         .first()
         .ok_or_else(|| anyhow!("answer has no media description"))?;
-    peer_from_media(sdp.connection.as_ref(), media)
+    peer_from_media(&sdp, media)
 }
 
 fn parse_sdp(body: &[u8]) -> Result<SessionDescription> {
@@ -338,14 +394,14 @@ fn parse_sdp(body: &[u8]) -> Result<SessionDescription> {
 fn parse_media_pair<T>(
     body: &[u8],
     what: &str,
-    from_media: impl Fn(Option<&Connection>, &MediaDescription) -> Result<T>,
+    from_media: impl Fn(&SessionDescription, &MediaDescription) -> Result<T>,
 ) -> Result<(Option<T>, Option<T>)> {
     let sdp = parse_sdp(body)?;
     info!("{what} sdp:\n{sdp}");
     let mut audio = None;
     let mut video = None;
     for media in &sdp.media_descriptions {
-        let parsed = from_media(sdp.connection.as_ref(), media)?;
+        let parsed = from_media(&sdp, media)?;
         if media.media.media == MediaType::Audio {
             audio = Some(parsed);
         } else if media.media.media == MediaType::Video {
@@ -402,15 +458,101 @@ pub fn parse_offer_all(body: &[u8]) -> Result<OfferMedias> {
     Ok(OfferMedias { audio, video })
 }
 
-fn offer_from_media(
-    session_conn: Option<&Connection>,
-    media: &MediaDescription,
-) -> Result<OfferMedia> {
+fn offer_from_media(sdp: &SessionDescription, media: &MediaDescription) -> Result<OfferMedia> {
     Ok(OfferMedia {
-        addr: media_ip(session_conn, media)?,
+        addr: media_ip(sdp.connection.as_ref(), media)?,
         port: media.media.port,
         codecs: parse_fmt_codecs(media)?,
+        transport: transport_from_media(&sdp.attributes, media),
     })
+}
+
+fn other_value<'a>(attrs: &'a [Attribute], key: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|attr| match attr {
+        Attribute::Other(name, Some(value)) if name == key => Some(value.as_str()),
+        _ => None,
+    })
+}
+
+/// 从一条 m-line + 会话属性解析传输信息; BUNDLE 归属需要 mid + 会话级
+/// `a=group:BUNDLE`.
+fn transport_from_media(session_attrs: &[Attribute], media: &MediaDescription) -> TransportSpec {
+    let mid = other_value(&media.attributes, "mid")
+        .map(str::trim)
+        .filter(|mid| !mid.is_empty())
+        .map(str::to_string);
+    let rtcp_mux = media
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, Attribute::Other(name, _) if name == "rtcp-mux"));
+    let rtcp_port = other_value(&media.attributes, "rtcp")
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|port| port.parse::<u16>().ok());
+    let rtcp_fb = media
+        .attributes
+        .iter()
+        .filter_map(|attr| {
+            let Attribute::Other(name, Some(value)) = attr else {
+                return None;
+            };
+            if name != "rtcp-fb" {
+                return None;
+            }
+            let mut parts = value.split_whitespace();
+            let payload_type = parts.next()?.parse::<u8>().ok()?;
+            let feedback = parts.collect::<Vec<_>>().join(" ");
+            (!feedback.is_empty()).then_some(RtcpFeedback {
+                payload_type,
+                feedback,
+            })
+        })
+        .collect();
+    let ssrc = media
+        .attributes
+        .iter()
+        .filter_map(|attr| {
+            let Attribute::Other(name, Some(value)) = attr else {
+                return None;
+            };
+            (name == "ssrc")
+                .then(|| value.split_whitespace().next()?.parse::<u32>().ok())
+                .flatten()
+        })
+        .collect();
+    let bundle_group = mid.as_ref().and_then(|mid| {
+        session_attrs.iter().find_map(|attr| {
+            let Attribute::Other(name, Some(value)) = attr else {
+                return None;
+            };
+            if name != "group" {
+                return None;
+            }
+            let mut parts = value.split_whitespace();
+            let semantics = parts.next()?;
+            (semantics.eq_ignore_ascii_case("BUNDLE") && parts.any(|member| member == mid))
+                .then(|| "BUNDLE".to_string())
+        })
+    });
+
+    TransportSpec {
+        mid,
+        rtcp_mux,
+        rtcp_port,
+        rtcp_fb,
+        ssrc,
+        bundle_group,
+    }
+}
+
+/// 在 session 级写 `a=group:BUNDLE <mids>`; mids 为空时不写.
+pub fn apply_bundle_group(sdp: &mut SessionDescription, semantics: &str, mids: &[String]) {
+    if mids.is_empty() {
+        return;
+    }
+    sdp.attributes.push(Attribute::Other(
+        "group".into(),
+        Some(format!("{} {}", semantics, mids.join(" "))),
+    ));
 }
 
 /// 会话级/媒体级 c= 继承 (RFC 4566): 媒体级没带 c= 就用会话级的
@@ -525,16 +667,14 @@ fn build_audio_answer(local_ip: IpAddr, port: u16, selected_pt: u8) -> SessionDe
 
 /// 从一路 MediaDescription 提取对端地址/编码. answer 每路只收窄到
 /// 一个编码 (RFC 3264), 取 fmt 列表第一个.
-fn peer_from_media(
-    session_conn: Option<&Connection>,
-    media: &MediaDescription,
-) -> Result<PeerMedia> {
+fn peer_from_media(sdp: &SessionDescription, media: &MediaDescription) -> Result<PeerMedia> {
     let first = parse_fmt_codecs(media)?.remove(0);
     Ok(PeerMedia {
-        addr: SocketAddr::new(media_ip(session_conn, media)?, media.media.port),
+        addr: SocketAddr::new(media_ip(sdp.connection.as_ref(), media)?, media.media.port),
         payload_type: first.payload_type,
         codec: first.codec,
         fmtp: first.fmtp,
+        transport: transport_from_media(&sdp.attributes, media),
     })
 }
 
@@ -747,6 +887,7 @@ mod tests {
                 payload_type: 8,
                 codec: "PCMA".into(),
                 fmtp: None,
+                transport: Default::default(),
             }
         );
     }
@@ -913,5 +1054,165 @@ mod tests {
         assert!(parse_answer(b"not sdp at all").is_err());
         // 没有 m= 行
         assert!(parse_answer(b"v=0\r\no=- 1 1 IN IP4 1.2.3.4\r\ns=-\r\nt=0 0\r\n").is_err());
+    }
+
+    #[test]
+    fn parses_per_media_transport_phone_default() {
+        let offer = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 192.168.1.2\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.168.1.2\r\n",
+            "t=0 0\r\n",
+            "m=audio 6000 RTP/AVP 0\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=rtcp:6001\r\n",
+            "a=sendrecv\r\n",
+            "m=video 6200 RTP/AVP 96\r\n",
+            "a=rtpmap:96 H264/90000\r\n",
+            "a=rtcp:6201\r\n",
+            "a=sendrecv\r\n",
+        );
+        let medias = parse_offer_all(offer.as_bytes()).unwrap();
+        let audio = medias.audio.expect("audio");
+        let video = medias.video.expect("video");
+        assert!(!audio.transport.rtcp_mux);
+        assert_eq!(audio.transport.rtcp_port, Some(6001));
+        assert!(!video.transport.rtcp_mux);
+        assert_eq!(video.transport.rtcp_port, Some(6201));
+        assert_eq!(audio.transport.mid, None);
+        assert_eq!(video.transport.bundle_group, None);
+    }
+
+    #[test]
+    fn parses_mux_mid_bundle_and_rtcp_fb() {
+        let offer = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 192.168.1.2\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.168.1.2\r\n",
+            "t=0 0\r\n",
+            "a=group:BUNDLE 0 1\r\n",
+            "m=audio 5000 RTP/AVP 111\r\n",
+            "a=mid:0\r\n",
+            "a=rtcp-mux\r\n",
+            "a=rtcp-fb:111 nack pli\r\n",
+            "a=ssrc:1234 cname:door\r\n",
+            "m=video 5002 RTP/AVP 96\r\n",
+            "a=mid:1\r\n",
+            "a=rtcp-mux\r\n",
+            "a=rtcp-fb:96 ccm fir\r\n",
+        );
+        let medias = parse_offer_all(offer.as_bytes()).unwrap();
+        let audio = medias.audio.expect("audio");
+        let video = medias.video.expect("video");
+        assert_eq!(audio.transport.mid.as_deref(), Some("0"));
+        assert!(audio.transport.rtcp_mux);
+        assert_eq!(audio.transport.bundle_group.as_deref(), Some("BUNDLE"));
+        assert_eq!(
+            audio.transport.rtcp_fb,
+            vec![RtcpFeedback {
+                payload_type: 111,
+                feedback: "nack pli".into()
+            }]
+        );
+        assert_eq!(audio.transport.ssrc, vec![1234]);
+        assert_eq!(video.transport.mid.as_deref(), Some("1"));
+        assert!(video.transport.rtcp_mux);
+        assert_eq!(video.transport.bundle_group.as_deref(), Some("BUNDLE"));
+        assert_eq!(
+            video.transport.rtcp_fb,
+            vec![RtcpFeedback {
+                payload_type: 96,
+                feedback: "ccm fir".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn applies_transport_attrs_to_answer_media() {
+        let mut answer = build_av_answer(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            40000,
+            40002,
+            PT_PCMU,
+            PT_H264,
+            None,
+        );
+        let spec = TransportSpec {
+            mid: Some("0".into()),
+            rtcp_mux: true,
+            rtcp_fb: vec![RtcpFeedback {
+                payload_type: 96,
+                feedback: "nack pli".into(),
+            }],
+            ..Default::default()
+        };
+        spec.apply_to(&mut answer.media_descriptions[0]);
+        let text = answer.to_string();
+        assert!(text.contains("a=mid:0"), "answer:\n{text}");
+        assert!(text.contains("a=rtcp-mux"), "answer:\n{text}");
+        assert!(text.contains("a=rtcp-fb:96 nack pli"), "answer:\n{text}");
+    }
+
+    #[test]
+    fn applies_non_mux_rtcp_port_and_bundle_group() {
+        let mut answer = build_av_answer(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            40000,
+            40002,
+            PT_PCMU,
+            PT_H264,
+            None,
+        );
+        let spec = TransportSpec {
+            mid: Some("audio".into()),
+            rtcp_port: Some(40001),
+            ..Default::default()
+        };
+        spec.apply_to(&mut answer.media_descriptions[0]);
+        apply_bundle_group(&mut answer, "BUNDLE", &["audio".into(), "video".into()]);
+        let text = answer.to_string();
+        assert!(text.contains("a=rtcp:40001"), "answer:\n{text}");
+        assert!(!text.contains("a=rtcp-mux"), "answer:\n{text}");
+        assert!(
+            text.contains("a=group:BUNDLE audio video"),
+            "answer:\n{text}"
+        );
+    }
+
+    #[test]
+    fn parses_real_1002_answer_non_mux_pcmu() {
+        let answer = concat!(
+            "v=0\r\n",
+            "o=dnake 993882006 993882006 IN IP4 192.168.11.168\r\n",
+            "s=dnake\r\n",
+            "c=IN IP4 192.168.11.168\r\n",
+            "t=0 0\r\n",
+            "m=audio 6000 RTP/AVP 0 101\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=rtpmap:101 telephone-event/8000\r\n",
+            "a=fmtp:101 0-11\r\n",
+            "a=rtcp:6001\r\n",
+            "a=sendrecv\r\n",
+            "m=video 6200 RTP/AVP 96\r\n",
+            "a=rtpmap:96 H264/90000\r\n",
+            "a=fmtp:96 profile-level-id=42001F; packetization-mode=1\r\n",
+            "a=ex_fmtp:96 2CIF=1\r\n",
+            "a=rtcp:6201\r\n",
+            "a=sendrecv\r\n",
+        );
+        let medias = parse_answer_all(answer.as_bytes()).unwrap();
+        let audio = medias.audio.expect("audio");
+        let video = medias.video.expect("video");
+        assert_eq!(audio.codec, "PCMU");
+        assert_eq!(audio.addr.port(), 6000);
+        assert_eq!(audio.transport.rtcp_port, Some(6001));
+        assert!(!audio.transport.rtcp_mux);
+        assert_eq!(video.codec, "H264");
+        assert_eq!(video.addr.port(), 6200);
+        assert_eq!(video.transport.rtcp_port, Some(6201));
+        assert!(!video.transport.rtcp_mux);
+        assert_eq!(video.transport.bundle_group, None);
     }
 }

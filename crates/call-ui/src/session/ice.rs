@@ -282,17 +282,23 @@ pub fn mirror_offer_transport_attrs(answer: &str, offer_text: &str) -> String {
     inject_answer_transport_attrs(answer, &transport)
 }
 
-/// offer 里与本端传输相关的属性.
-#[derive(Default)]
-struct OfferTransport {
-    audio_mid: Option<String>,
-    video_mid: Option<String>,
+/// 一条 m-line 的传输属性.
+#[derive(Default, Clone)]
+struct MediaTransport {
+    mid: Option<String>,
     rtcp_mux: bool,
 }
 
+/// offer 里与本端传输相关的属性, 按 m-line 分开.
+#[derive(Default)]
+struct OfferTransport {
+    audio: MediaTransport,
+    video: MediaTransport,
+}
+
 fn parse_offer_transport(offer_text: &str) -> OfferTransport {
-    let mut sections: Vec<(String, Option<String>)> = Vec::new();
-    let mut current: Option<(String, Option<String>)> = None;
+    let mut sections: Vec<(String, MediaTransport)> = Vec::new();
+    let mut current: Option<(String, MediaTransport)> = None;
     for raw in offer_text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("m=") {
@@ -304,35 +310,40 @@ fn parse_offer_transport(offer_text: &str) -> OfferTransport {
                 .next()
                 .unwrap_or_default()
                 .to_string();
-            current = Some((media, None));
+            current = Some((media, MediaTransport::default()));
         } else if let Some(mid) = line.strip_prefix("a=mid:")
-            && let Some((_, current_mid)) = current.as_mut()
+            && let Some((_, current)) = current.as_mut()
         {
-            *current_mid = Some(mid.trim().to_string());
+            current.mid = Some(mid.trim().to_string());
+        } else if line.eq_ignore_ascii_case("a=rtcp-mux")
+            && let Some((_, current)) = current.as_mut()
+        {
+            current.rtcp_mux = true;
         }
     }
     if let Some(section) = current {
         sections.push(section);
     }
 
+    let find = |media: &str| {
+        sections
+            .iter()
+            .find(|(name, _)| name == media)
+            .map(|(_, transport)| transport.clone())
+            .unwrap_or_default()
+    };
     OfferTransport {
-        audio_mid: section_mid(&sections, "audio"),
-        video_mid: section_mid(&sections, "video"),
-        rtcp_mux: offer_text
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("a=rtcp-mux")),
+        audio: find("audio"),
+        video: find("video"),
     }
 }
 
-fn section_mid(sections: &[(String, Option<String>)], media: &str) -> Option<String> {
-    sections
-        .iter()
-        .find(|(name, _)| name == media)
-        .and_then(|(_, mid)| mid.clone())
-}
-
 fn inject_answer_transport_attrs(answer: &str, transport: &OfferTransport) -> String {
-    if transport.audio_mid.is_none() && transport.video_mid.is_none() && !transport.rtcp_mux {
+    if transport.audio.mid.is_none()
+        && transport.video.mid.is_none()
+        && !transport.audio.rtcp_mux
+        && !transport.video.rtcp_mux
+    {
         return answer.to_string();
     }
 
@@ -345,27 +356,19 @@ fn inject_answer_transport_attrs(answer: &str, transport: &OfferTransport) -> St
         out.push_str(line);
         out.push_str("\r\n");
         if line.starts_with("m=audio") {
-            push_media_transport_attrs(
-                &mut out,
-                transport.audio_mid.as_deref(),
-                transport.rtcp_mux,
-            );
+            push_media_transport_attrs(&mut out, &transport.audio);
         } else if line.starts_with("m=video") {
-            push_media_transport_attrs(
-                &mut out,
-                transport.video_mid.as_deref(),
-                transport.rtcp_mux,
-            );
+            push_media_transport_attrs(&mut out, &transport.video);
         }
     }
     out
 }
 
-fn push_media_transport_attrs(out: &mut String, mid: Option<&str>, rtcp_mux: bool) {
-    if let Some(mid) = mid {
+fn push_media_transport_attrs(out: &mut String, transport: &MediaTransport) {
+    if let Some(mid) = transport.mid.as_deref() {
         out.push_str(&format!("a=mid:{mid}\r\n"));
     }
-    if rtcp_mux {
+    if transport.rtcp_mux {
         out.push_str("a=rtcp-mux\r\n");
     }
 }
@@ -535,7 +538,18 @@ mod tests {
         );
         assert!(out.contains("a=mid:as"), "answer:\n{out}");
         assert!(out.contains("a=mid:vs"), "answer:\n{out}");
-        assert_eq!(out.matches("a=rtcp-mux").count(), 2, "answer:\n{out}");
+        assert_eq!(
+            out.matches("a=rtcp-mux").count(),
+            1,
+            "only the audio m-line offered mux:\n{out}"
+        );
+        let audio_pos = out.find("m=audio").expect("audio m-line");
+        let mux_pos = out.find("a=rtcp-mux").expect("audio mux");
+        let video_pos = out.find("m=video").expect("video m-line");
+        assert!(
+            audio_pos < mux_pos && mux_pos < video_pos,
+            "mux must stay on the audio m-line:\n{out}"
+        );
         assert!(out.contains("a=rtpmap:96 opus/48000/2"), "answer:\n{out}");
     }
 

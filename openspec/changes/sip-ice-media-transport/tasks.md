@@ -15,13 +15,13 @@
 
 ## 1. TransportSpec 与 SDP
 
-- [ ] 1.1 在 `ipcam-sip/src/sdp.rs` 或新模块定义按 m-line 的 `TransportSpec`（`rtcp_mux`/`rtcp_port`/`mid`/`bundle_group`/`rtcp_fb`/`ssrc`）
-- [ ] 1.2 `OfferMedias`/`PeerMedias` 保留每条 m-line 的传输属性，不再用全局 `rtcp_mux`
-- [ ] 1.3 生成 answer 时按 m-line 写入 `a=rtcp-mux`、`a=rtcp:<port>`、`a=mid`
-- [ ] 1.4 解析/generate `a=rtcp-fb`（按 PT）
-- [ ] 1.5 解析/generate `a=group:BUNDLE` 与 `a=mid`（阶段 F 前 answer 不写 group；阶段 F 后写 group）
-- [ ] 1.6 增加 SDP fixture：手机默认、桌面 Bundle、真实 1002（PCMU + `a=rtcp` 非 mux）、普通 RTP、mux-no-ICE、混合 m-line、audio-only、port 0
-- [ ] 1.7 回归：手机默认 offer 的 answer 含 component 2 候选与 `a=rtcp`
+- [x] 1.1 在 `ipcam-sip/src/sdp.rs` 定义按 m-line 的 `TransportSpec`（`rtcp_mux`/`rtcp_port`/`mid`/`bundle_group`/`rtcp_fb`/`ssrc`）
+- [x] 1.2 `OfferMedia`/`PeerMedia` 保留每条 m-line 的 `TransportSpec`，不再用全局 `rtcp_mux`
+- [ ] 1.3 生成 answer 时按 m-line 写入 `a=rtcp-mux`、`a=rtcp:<port>`、`a=mid`（mid/mux 已按 m-line；`a=rtcp` 随 Phase A 端口）
+- [x] 1.4 解析/generate `a=rtcp-fb`（按 PT）
+- [x] 1.5 解析/generate `a=group:BUNDLE` 与 `a=mid`（阶段 F 前 answer 不写 group；`apply_bundle_group` 已备）
+- [x] 1.6 增加 SDP fixture：手机默认、桌面 Bundle、真实 1002（PCMU + `a=rtcp` 非 mux）、普通 RTP、mux-no-ICE、混合 m-line、audio-only、port 0
+- [ ] 1.7 回归：手机默认 offer 的 answer 含 component 2 候选与 `a=rtcp`（Phase A）
 
 ## 2. ICE component 2 与双模式
 
