@@ -26,6 +26,7 @@ export component ManualCameraDialog inherits VerticalLayout {
         KitScrollArea {
             width: 100%;
             height: 100%;
+            modal-layer: root.modal-layer;
             // 非 overlay: 滚动条占独立 gutter, 不会压在输入框上.
             overlay-scrollbars: false;
 
@@ -36,6 +37,7 @@ export component ManualCameraDialog inherits VerticalLayout {
                     clearable: true;
                     width: 100%;
                     min-width: 0;
+                    modal-layer: root.modal-layer;
                     label: @tr("名称");
                     text <=> root.name-text;
                     changed has-focus => {
@@ -47,6 +49,7 @@ export component ManualCameraDialog inherits VerticalLayout {
                     clearable: true;
                     width: 100%;
                     min-width: 0;
+                    modal-layer: root.modal-layer;
                     label: "RTSP URL";
                     text <=> root.uri-text;
                     changed has-focus => {
@@ -58,6 +61,7 @@ export component ManualCameraDialog inherits VerticalLayout {
                     clearable: true;
                     width: 100%;
                     min-width: 0;
+                    modal-layer: root.modal-layer;
                     label: @tr("用户名");
                     description: @tr("留空使用默认 admin");
                     text <=> root.user-text;
@@ -70,6 +74,7 @@ export component ManualCameraDialog inherits VerticalLayout {
                     clearable: true;
                     width: 100%;
                     min-width: 0;
+                    modal-layer: root.modal-layer;
                     label: @tr("密码");
                     description: @tr("留空使用默认 123456");
                     input-type: password;

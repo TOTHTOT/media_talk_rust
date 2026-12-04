@@ -86,6 +86,8 @@ export component DialPage inherits Rectangle {
         name-text <=> root.contact-name;
         number-text <=> root.contact-number;
         save(id, name, number) => {
+            // 先释放输入框焦点再关闭, 确保屏幕键盘收起.
+            contact-dialog.release-focus();
             if (id < 0) {
                 // 新增后清空搜索, 保证新联系人立刻出现在列表里.
                 root.contact-query = "";
@@ -100,6 +102,7 @@ export component DialPage inherits Rectangle {
             contacts-card.focus-add();
         }
         cancelled => {
+            contact-dialog.release-focus();
             root.contact-dialog-open = false;
             root.contact-editing-id = -1;
             root.contact-name = "";

@@ -103,13 +103,24 @@ export component CameraDialogs inherits Rectangle {
         }
     }
 
+    // 关闭时先把焦点从输入框挪走, 否则隐藏字段仍持有焦点, 键盘不收起.
+    focus-sink := FocusScope {
+        width: 1px;
+        height: 1px;
+    }
+
+    function close() {
+        focus-sink.focus();
+        root.mode = 0;
+    }
+
     function act(token: int) {
         if (token == 0) {
-            root.mode = 0;
+            root.close();
         } else if (root.mode == 2) {
             if (token == 1) {
                 root.add-camera(root.manual-name, root.manual-uri, root.manual-user, root.manual-pass);
-                root.mode = 0;
+                root.close();
             }
         } else if (token == 10) {
             root.search-cameras();
@@ -139,7 +150,7 @@ export component CameraDialogs inherits Rectangle {
         title: root.mode == 2 ? @tr("手动添加摄像头") : @tr("搜索添加摄像头");
         close-label: @tr("关闭");
         // footer 由 body 内的 CameraDialogFooter 渲染, 以便动作按钮等宽.
-        dismiss(reason) => { root.mode = 0; }
+        dismiss(reason) => { root.close(); }
         restore-focus => { root.closed(root.last-mode); }
 
         if root.mode == 1: SearchCameraDialog {
@@ -160,7 +171,7 @@ export component CameraDialogs inherits Rectangle {
             pass-text <=> root.search-pass;
             save-discovered-camera(xaddr, name, user, pass, token) => {
                 root.save-discovered-camera(xaddr, name, user, pass, token);
-                root.mode = 0;
+                root.close();
             }
         }
 

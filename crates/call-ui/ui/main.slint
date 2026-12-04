@@ -190,6 +190,8 @@ export component MainWindow inherits Window {
     // focus-in 重新唤出. 逐字段 focused-id 登记已整体移除 — Rust 提交
     // 门控只问 "有无聚焦框" (本镜像经 kb-any-field-focused 喂给控制器).
     property <bool> any-field-focused: TextInputInterface.text-input-focused;
+    // 诊断/测试: 是否有原生输入框持有焦点 (屏幕键盘显隐依据).
+    out property <bool> text-input-focused: TextInputInterface.text-input-focused;
     changed any-field-focused => {
         KeyboardCtx.collapsed = false; // 闩随真实失焦复位 (gain 时本就未收)
         if !root.any-field-focused {

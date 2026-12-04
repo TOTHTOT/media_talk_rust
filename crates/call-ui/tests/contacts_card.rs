@@ -92,11 +92,50 @@ fn contacts_search_add_and_edit_are_headless() {
         "测试联系人"
     );
     assert!(
+        ui.get_text_input_focused(),
+        "typing in the dialog should hold text-input focus"
+    );
+    assert!(
         find_button(&ui, "保存").accessible_enabled().unwrap(),
         "save should enable after both fields are filled"
     );
+
+    // 点弹窗里的空白应让输入框失焦; 之前焦点会一直留在姓名字段.
+    let body = ElementHandle::find_by_element_id(&ui, "ContactDialog::body-focus")
+        .next()
+        .expect("dialog body focus scope");
+    let body_pos = body.absolute_position();
+    let blank = slint::LogicalPosition::new(body_pos.x + 4.0, body_pos.y + 4.0);
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: blank });
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: blank,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: blank,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    assert!(
+        !ui.get_text_input_focused(),
+        "clicking dialog blank space must release text-input focus"
+    );
+    // 字段仍在背景点击层之上, 再点输入框应重新聚焦.
+    find_field(&ui, "姓名").mock_single_click(slint::platform::PointerEventButton::Left);
+    assert!(
+        ui.get_text_input_focused(),
+        "clicking the field must focus it again"
+    );
+
     press(&ui, "保存");
     slint::platform::update_timers_and_animations();
+    assert!(
+        !ui.get_text_input_focused(),
+        "closing the dialog must release text-input focus so the keyboard hides"
+    );
     assert_eq!(
         added
             .borrow()
