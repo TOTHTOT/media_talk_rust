@@ -11,6 +11,7 @@
 - [x] 0.9 spike：主动发 PLI。结论：`rtph264depay request-keyframe` 不自动发 PLI（事件缺 ssrc/payload，且需要源 RTCP 地址）；Phase D 必须做显式桥接
 - [x] 0.10 spike：`funnel` + `nicesink`。`funnel`/`udpsink` 与 `nicesink(2)` 已分别验证；组合留 Phase C 回归
 - [ ] 0.11 板上复核：1.24.13 的 mux 接收、`funnel` 发送、`nicesrc(2)`、PLI/FIR
+- [x] 0.12 真机 1002：非 mux，audio PCMU/8000，video H264，`a=rtcp:6001/6201`；ICE Opus-only 不兼容，待 Q7
 
 ## 1. TransportSpec 与 SDP
 
@@ -19,7 +20,7 @@
 - [ ] 1.3 生成 answer 时按 m-line 写入 `a=rtcp-mux`、`a=rtcp:<port>`、`a=mid`
 - [ ] 1.4 解析/generate `a=rtcp-fb`（按 PT）
 - [ ] 1.5 解析/generate `a=group:BUNDLE` 与 `a=mid`（阶段 F 前 answer 不写 group；阶段 F 后写 group）
-- [ ] 1.6 增加 SDP fixture：手机默认、桌面 Bundle、普通 RTP、mux-no-ICE、混合 m-line、audio-only、port 0
+- [ ] 1.6 增加 SDP fixture：手机默认、桌面 Bundle、真实 1002（PCMU + `a=rtcp` 非 mux）、普通 RTP、mux-no-ICE、混合 m-line、audio-only、port 0
 - [ ] 1.7 回归：手机默认 offer 的 answer 含 component 2 候选与 `a=rtcp`
 
 ## 2. ICE component 2 与双模式

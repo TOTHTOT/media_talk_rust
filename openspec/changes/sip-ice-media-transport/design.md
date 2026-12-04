@@ -133,7 +133,27 @@ nicesink(2)` 与 `nicesrc(2) → appsink`，B 侧 `attach_recv_on(2)` /
   transport 发出；
 - 必须用“对端已经发过 RTCP”的用例验证（否则源可能没有 RTCP 地址）。
 
-#### 7. 参考实现
+#### 7. 真实门口机 1002 的 SDP（2026-12-04）
+
+通过本机 rustpbx（192.168.11.17:5062，9999/changeme）呼 1002，返回 200 OK。
+用 `--recv-only`（offer `a=recvonly`）且不启动 sender，门口机没有收到本端
+RTP；本端仍收到 21 个视频包/4 个音频包。
+
+answer（来自 192.168.11.168）：
+
+- audio: PCMU/8000 + telephone-event/8000，`a=rtcp:6001`
+- video: H264/90000，packetization-mode=1，`a=rtcp:6201`
+- `a=sendrecv`；**没有 `a=rtcp-mux`，没有 BUNDLE**
+
+影响：
+
+- 真实门禁机是 **非 mux + PCMU**；当前 ICE 路径只支持 Opus/H264，
+  不能直接和这台设备走 ICE。
+- 它的 `a=rtcp:6001/6201` 正好是 Phase A/B 的真实非 mux 测试目标。
+- 门禁机是否只走 SIP 普通 RTP（PCMU），还是要把 PCMU 加进 ICE 媒体链，
+  见 Q7。
+
+#### 8. 参考实现
 
 - `rtpbin` 文档明确：多个 RTP session 用 RTCP SR 做同步。
 - `webrtcbin` 内部也是 `rtpbin` + `rtprtxsend/rtprtxreceive` + PLI/FIR/NACK，是架构参考；不能直接复用，因为它外层是 DTLS/SRTP。
@@ -381,7 +401,14 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 3. **真 BUNDLE**：本期做（阶段 F）。
 4. **TURN**：本期不做，后置。
 5. **发送侧 SR**：必须。
-6. **编解码**：只支持 Opus/H264；PCMU/PCMA/H265 不在本期。
+6. **编解码（待复核）**：原定只支持 Opus/H264；2026-12-04 实测 1002 是 PCMU/H264。
+
+### 待定（2026-12-04 实测）
+
+7. **门禁机 1002 的 PCMU**：真实设备 audio 是 PCMU/8000，不是 Opus。
+   - 若门禁机只走 SIP 普通 RTP：现有 `rtp_recv` 已支持 PCMU，本期不用改 ICE 编解码。
+   - 若要门禁机也走 ICE：需要给 ICE 媒体链加 PCMU
+     （`rtppcmupay`/`rtppcmudepay` + 动态 PT），并重新评估 Q6。
 
 ### P1（实现前 spike）
 

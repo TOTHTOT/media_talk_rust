@@ -19,6 +19,7 @@ use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::sip as rsip;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::select;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -55,6 +56,13 @@ struct Args {
     /// 而对端物理网段不可达), 此时用这个选项显式指定 192.168.x.x 网卡
     #[arg(long)]
     local_ip: Option<IpAddr>,
+    /// 只收不发: offer 改成 recvonly, 不启动 RTP sender.
+    /// 用于门口机不能调音量、不想让它播本端声音的场景.
+    #[arg(long)]
+    recv_only: bool,
+    /// 建立后自动挂断的秒数; 0 = 等 Ctrl+C.
+    #[arg(long, default_value_t = 0)]
+    duration: u64,
 }
 
 #[tokio::main]
@@ -106,7 +114,11 @@ async fn main() -> Result<()> {
         video_port,
         &[PT_PCMU, PT_PCMA],
     );
-    info!(%callee, audio_port, video_port, "calling, SDP offer:\n{}", offer.to_string());
+    let mut offer_text = offer.to_string();
+    if args.recv_only {
+        offer_text = offer_text.replace("a=sendrecv", "a=recvonly");
+    }
+    info!(%callee, audio_port, video_port, recv_only = args.recv_only, "calling, SDP offer:\n{offer_text}");
 
     let dialog_layer = client.dialog_layer.clone();
     let (state_sender, state_receiver) = dialog_layer.new_dialog_state_channel();
@@ -127,7 +139,7 @@ async fn main() -> Result<()> {
         caller: client.contact.clone(),
         contact: client.contact.clone(),
         credential: Some(credential),
-        offer: Some(offer.to_string().into_bytes()),
+        offer: Some(offer_text.into_bytes()),
         ..Default::default()
     };
     // 注册循环和呼叫并行：INVITE 的 407/401 challenge 由 rsipstack
@@ -140,6 +152,7 @@ async fn main() -> Result<()> {
         r = call_until_hangup(
             dialog_layer, invite_option, state_sender, video_src, audio_src,
             args.max_width, (audio_port, video_port), (audio_rtp_sock, video_rtp_sock),
+            args.recv_only, args.duration,
         ) => {
             if let Err(e) = r {
                 warn!(error = ?e, "call failed");
@@ -165,6 +178,8 @@ async fn call_until_hangup(
     rtp_ports: (u16, u16),
     // 共享 RTP socket: 收发管线经它对称收发, 全程持有
     rtp_sockets: (ipcam_gst::SharedUdpSocket, ipcam_gst::SharedUdpSocket),
+    recv_only: bool,
+    duration: u64,
 ) -> Result<()> {
     let (dialog, resp) = dialog_layer.do_invite(invite_option, state_sender).await?;
     let resp = resp.ok_or_else(|| anyhow!("INVITE got no final response"))?;
@@ -210,45 +225,62 @@ async fn call_until_hangup(
         }
     };
 
-    // 发送 pt/编码必须用对端 answer 里的值 (动态 pt 分方向, 编码同理 --
-    // answer 收窄成什么就发什么, 见 sdp 模块注释)
-    let audio = peers.audio.and_then(|p| {
-        ipcam_gst::sendable_audio_codec(&p.codec)
-            .map(|codec| ipcam_gst::AudioDest {
-                addr: p.addr,
-                payload_type: p.payload_type,
-                codec,
-            })
-            .or_else(|| {
-                warn!(codec = %p.codec, "answer picked an audio codec we cannot send, skip audio");
-                None
-            })
-    });
-    let (has_audio, has_video) = (audio.is_some(), peers.video.is_some());
-    let sender = ipcam_gst::start_rtp_sender(ipcam_gst::RtpSendConfig {
-        audio: audio.map(|d| (audio_src.clone(), d)),
-        video: peers.video.map(|p| {
-            (
-                video_src.clone(),
-                ipcam_gst::RtpDest {
+    // recvonly: 不启动 sender, 门口机不会收到任何 RTP.
+    let sender = if recv_only {
+        None
+    } else {
+        // 发送 pt/编码必须用对端 answer 里的值 (动态 pt 分方向, 编码同理 --
+        // answer 收窄成什么就发什么, 见 sdp 模块注释)
+        let audio = peers.audio.and_then(|p| {
+            ipcam_gst::sendable_audio_codec(&p.codec)
+                .map(|codec| ipcam_gst::AudioDest {
                     addr: p.addr,
                     payload_type: p.payload_type,
-                    // 0 = 配置不限宽; 再按对端 answer fmtp 声明的解码
-                    // 上限收紧 (只收不放), 门口机按 640 保守发
-                    max_width: ipcam_sip::sdp::clamp_max_width(
-                        (max_width > 0).then_some(max_width),
-                        p.fmtp.as_deref(),
-                    ),
-                },
-            )
-        }),
-        audio_socket: has_audio.then(|| audio_sock.clone()),
-        video_socket: has_video.then(|| video_sock.clone()),
-    })?;
-    info!("call established, streaming to peer + playing peer media, ctrl+c to hang up");
+                    codec,
+                })
+                .or_else(|| {
+                    warn!(codec = %p.codec, "answer picked an audio codec we cannot send, skip audio");
+                    None
+                })
+        });
+        let (has_audio, has_video) = (audio.is_some(), peers.video.is_some());
+        Some(ipcam_gst::start_rtp_sender(ipcam_gst::RtpSendConfig {
+            audio: audio.map(|d| (audio_src.clone(), d)),
+            video: peers.video.map(|p| {
+                (
+                    video_src.clone(),
+                    ipcam_gst::RtpDest {
+                        addr: p.addr,
+                        payload_type: p.payload_type,
+                        // 0 = 配置不限宽; 再按对端 answer fmtp 声明的解码
+                        // 上限收紧 (只收不放), 门口机按 640 保守发
+                        max_width: ipcam_sip::sdp::clamp_max_width(
+                            (max_width > 0).then_some(max_width),
+                            p.fmtp.as_deref(),
+                        ),
+                    },
+                )
+            }),
+            audio_socket: has_audio.then(|| audio_sock.clone()),
+            video_socket: has_video.then(|| video_sock.clone()),
+        })?)
+    };
+    info!(
+        recv_only,
+        duration, "call established, playing peer media, waiting to hang up"
+    );
 
-    tokio::signal::ctrl_c().await.ok();
-    sender.stop();
+    if duration > 0 {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = tokio::time::sleep(Duration::from_secs(duration)) => {}
+        }
+    } else {
+        tokio::signal::ctrl_c().await.ok();
+    }
+    if let Some(sender) = sender {
+        sender.stop();
+    }
     if let Some(r) = receiver {
         r.stop();
     }
