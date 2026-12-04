@@ -239,6 +239,8 @@ pub struct IceAgent {
     mainloop: glib::MainLoop,
     agent: *mut sys::NiceAgent,
     stream: u32,
+    /// 本 agent 建了几个 component (1=RTP only, 2=RTP+RTCP).
+    components: u32,
     state_tx: watch::Sender<IceState>,
     /// glib 线程句柄; Option 只为 Drop 里 take() 后 join (Drop 拿的是
     /// &mut self, 不能消费字段).
@@ -436,6 +438,7 @@ impl IceAgent {
         if cfg.components == 0 {
             return Err(IceError::CreateStream);
         }
+        let components = cfg.components;
         // MainContext::new 不绑定线程: 这里 (调用方线程) 创建, glib 线程使用.
         let ctx = glib::MainContext::new();
         let (ready_tx, ready_rx) =
@@ -476,6 +479,7 @@ impl IceAgent {
             mainloop,
             agent: agent.0,
             stream,
+            components,
             state_tx,
             loop_thread: Some(thread),
         })
@@ -606,27 +610,62 @@ impl IceAgent {
         self.state_tx.subscribe()
     }
 
+    /// 本 agent 建了几个 component (1=RTP only, 2=RTP+RTCP).
+    pub fn components(&self) -> u32 {
+        self.components
+    }
+
+    /// 指定 component 是否已选中路径 (component 1/2).
+    pub async fn component_connected(&self, component: u32) -> bool {
+        self.selected_pair(component).await.is_some()
+    }
+
     /// 等待组件进入 Connected; Failed 立即返回 [`IceError::ConnectFailed`],
     /// 超时返回 [`IceError::Timeout`].
+    ///
+    /// 双 component agent 必须 RTP/RTCP 两个 component 都选中路径才算连通;
+    /// 只等 agent 级状态会在 component 1 连上时提前返回.
     ///
     /// # Arguments
     ///
     /// * `timeout`: 最长等待时间
     pub async fn wait_connected(&self, timeout: Duration) -> Result<(), IceError> {
-        let mut rx = self.state_rx();
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match *rx.borrow() {
-                IceState::Connected => return Ok(()),
-                IceState::Failed => return Err(IceError::ConnectFailed),
-                _ => {}
-            }
-            tokio::select! {
-                _ = rx.changed() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(IceError::Timeout("connected"));
+        if self.components <= 1 {
+            let mut rx = self.state_rx();
+            loop {
+                match *rx.borrow() {
+                    IceState::Connected => return Ok(()),
+                    IceState::Failed => return Err(IceError::ConnectFailed),
+                    _ => {}
+                }
+                tokio::select! {
+                    _ = rx.changed() => {}
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(IceError::Timeout("connected"));
+                    }
                 }
             }
+        }
+
+        loop {
+            if *self.state_rx().borrow() == IceState::Failed {
+                return Err(IceError::ConnectFailed);
+            }
+            let mut all = true;
+            for component in 1..=self.components {
+                if self.selected_pair(component).await.is_none() {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(IceError::Timeout("connected"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

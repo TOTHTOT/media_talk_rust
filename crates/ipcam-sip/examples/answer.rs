@@ -333,6 +333,7 @@ fn start_receiver(
     match start_rtp_receiver(RtpRecvConfig {
         path: Some(output_dir.join("call.ts")),
         playback: true,
+        sip: None,
         video_tap: None,
         tap_max_width: None,
         video: video.map(|c| (ports.1, c)),

@@ -202,6 +202,7 @@ async fn call_until_hangup(
     let receiver = match ipcam_gst::start_rtp_receiver(ipcam_gst::RtpRecvConfig {
         path: None,
         playback: true,
+        sip: None,
         video_tap: None,
         tap_max_width: None,
         audio: peers

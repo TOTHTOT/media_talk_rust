@@ -42,6 +42,20 @@ impl RtpPorts {
 pub struct RecvSockets {
     pub audio: ipcam_gst::SharedUdpSocket,
     pub video: ipcam_gst::SharedUdpSocket,
+    /// 非 mux 的 RTCP socket; mux 时也绑定但不使用 (端口写 a=rtcp 后由
+    /// Phase B 的 rtpbin 消费).
+    pub audio_rtcp: ipcam_gst::SharedUdpSocket,
+    pub video_rtcp: ipcam_gst::SharedUdpSocket,
+}
+
+impl RecvSockets {
+    pub fn audio_rtcp_port(&self) -> Option<u16> {
+        ipcam_gst::udp_socket_port(&self.audio_rtcp).ok()
+    }
+
+    pub fn video_rtcp_port(&self) -> Option<u16> {
+        ipcam_gst::udp_socket_port(&self.video_rtcp).ok()
+    }
 }
 
 /// 为本路通话绑定 RTP socket 并确定接收端口.
@@ -58,11 +72,23 @@ pub fn bind_recv_sockets(
     let bind_pair = |audio_port: u16, video_port: u16| {
         let audio = ipcam_gst::bind_udp_socket(std::net::IpAddr::V4(local), audio_port)?;
         let video = ipcam_gst::bind_udp_socket(std::net::IpAddr::V4(local), video_port)?;
+        // RTCP 不要求 port+1 (answer 用 a=rtcp 写实际端口), 用临时端口
+        // 避免和另一路 RTP 的自定义端口撞.
+        let audio_rtcp = ipcam_gst::bind_udp_socket(std::net::IpAddr::V4(local), 0)?;
+        let video_rtcp = ipcam_gst::bind_udp_socket(std::net::IpAddr::V4(local), 0)?;
         let ports = RtpPorts {
             audio: ipcam_gst::udp_socket_port(&audio)?,
             video: ipcam_gst::udp_socket_port(&video)?,
         };
-        Ok::<_, std::io::Error>((ports, RecvSockets { audio, video }))
+        Ok::<_, std::io::Error>((
+            ports,
+            RecvSockets {
+                audio,
+                video,
+                audio_rtcp,
+                video_rtcp,
+            },
+        ))
     };
     if let Some(preferred) = preferred {
         match bind_pair(preferred.audio, preferred.video) {

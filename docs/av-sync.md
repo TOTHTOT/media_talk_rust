@@ -293,6 +293,30 @@ sequenceDiagram
   `rtpsession` 会向上游发 `GstForceKeyUnit`; `x264enc` 实测输出关键帧.
   发送和接收分属两个 pipeline 时, 这个事件没有去处.
 
+### 5.8 落地状态 (2026-12)
+
+已落地并有无头回归覆盖:
+
+- **接收 (SIP 普通 RTP)**: `RtpRecvConfig.sip = Some(SipRecvConfig)` 时
+  `rtp_recv` 建一个 `rtpbin`; 音频 session 0、视频 session 1, mux 流直接进
+  `recv_rtp_sink`, 非 mux 的 RTCP 走独立 udpsrc + `recv_rtcp_sink`. mux 时
+  用空 `appsrc` 占住 `recv_rtcp_sink` 建立 `sync_src`. 不开 `sip` 的录像/
+  监控路径仍是原来的直连 depay, 行为不变.
+- **接收/发送 (ICE)**: `ice_media` 改为单 `rtpbin`: 每路媒体一个 session,
+  `nicesrc(1)` 收 RTP、`nicesrc(2)` 收非 mux RTCP, 发送侧
+  `send_rtp_src` + `send_rtcp_src` 经通用 `funnel` 进 `nicesink(1)`.
+  `x264enc`/`opusenc` 与 rtpbin 同 pipeline, PLI 能直接送达编码器.
+- **SR**: ICE 发送侧由 rtpbin 自动产生 SR; 回归测试在对端收到 PT=200.
+- **BUNDLE**: `IceMediaConfig.bundle=true` 时音视频共用一个 agent/5-tuple、
+  一个 rtpbin session, 发送侧 `rtpfunnel` 合两路 RTP 再进 `send_rtp_sink_0`;
+  SIP answer 只有在 offer 带 `a=group:BUNDLE` + 两条 `a=mid` 且都声明
+  `a=rtcp-mux` 时才走该路径, 否则维持分开的 5-tuple.
+- **视频 tap**: ICE 的 appsink 改为 `sync=true`, 按 rtpbin 的 PTS 渲染;
+  仍保留 drop/max-buffers 防止慢消费者积压.
+
+未落地: 普通 RTP `rtp_send` 还没有接 rtpbin (ICE 发送已接); 主动 PLI
+(丢包触发) 与 PLI/FIR 统计仍未做. 板上 1.24.13 复核见 tasks 0.11.
+
 ## 6. 附: 视频帧交给 Slint 上屏的拷贝次数
 
 `video-frame` 是 `MainWindow` 上的 `in property <image>`

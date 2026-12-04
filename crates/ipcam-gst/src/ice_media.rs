@@ -90,6 +90,14 @@ pub struct IceMediaConfig<'a> {
     pub codecs: IceCodecs,
     /// 发送限宽, 0 = 不限 (转 Option 传给源支路, 与 RtpDest 语义一致).
     pub max_width: u32,
+    /// 音频是否 rtcp-mux: true 时 RTCP 在 component 1, 不建 nicesrc(2);
+    /// false 时 component 2 需要独立的 nicesrc(2) 驱动连通/收 RTCP.
+    pub audio_rtcp_mux: bool,
+    /// 视频同上.
+    pub video_rtcp_mux: bool,
+    /// true = 音视频共用一个 ICE agent/5-tuple 和 rtpbin session 0
+    /// (真 BUNDLE). false = 每路独立 session 0/1.
+    pub bundle: bool,
     /// 收端帧回调 (video=RGBA 帧, audio=S16LE 块), 与 ingest tap 同语义;
     /// 视频收分支路仅在 video tap 存在时建 (无消费者不建, 同 ingest 纪律).
     pub taps: RawTaps,
@@ -168,9 +176,117 @@ pub fn start_ice_media(cfg: &IceMediaConfig<'_>) -> Result<IceMediaHandle, GstSt
 
     let pipeline = gst::Pipeline::new();
     let bytes = Arc::new(AtomicBytes::default());
-    build_receive_branches(&pipeline, cfg, agents, &bytes)?;
-    build_video_send_branch(&pipeline, cfg, agents, &bytes)?;
-    build_audio_send_branch(&pipeline, cfg, agents, &bytes)?;
+    let rtpbin = build_rtpbin(cfg)?;
+    pipeline
+        .add(&rtpbin)
+        .map_err(|e| GstStreamError::Init(format!("add ICE rtpbin: {e}")))?;
+    let video_session = if cfg.bundle { 0 } else { 1 };
+    let bundle_agent = agents.video.or(agents.audio);
+    let recv_routes = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::<
+        (u32, u32),
+        gst::Element,
+    >::new()));
+    let send_channels = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::<
+        u32,
+        SendChannel,
+    >::new()));
+
+    // 收发共用一个 rtpbin session: 收端 SR 驱动 NTP/PTS, 对端 PLI 经同一
+    // session 的 send 侧向上游发 GstForceKeyUnit 到 x264enc.
+    if cfg.bundle {
+        // 真 BUNDLE: 一个 5-tuple/一个 session, 音频视频按 PT 路由.
+        if (video_wanted(cfg) || audio_wanted(cfg))
+            && let Some(agent) = bundle_agent
+        {
+            build_receive_input(
+                &pipeline,
+                &rtpbin,
+                agent,
+                0,
+                cfg.audio_rtcp_mux && cfg.video_rtcp_mux,
+                &bytes,
+                "bundle",
+            )?;
+        }
+    } else {
+        if video_wanted(cfg) {
+            build_receive_input(
+                &pipeline,
+                &rtpbin,
+                agents.video.expect("video agent validated"),
+                video_session,
+                cfg.video_rtcp_mux,
+                &bytes,
+                "video",
+            )?;
+        }
+        if audio_wanted(cfg) {
+            build_receive_input(
+                &pipeline,
+                &rtpbin,
+                agents.audio.expect("audio agent validated"),
+                0,
+                cfg.audio_rtcp_mux,
+                &bytes,
+                "audio",
+            )?;
+        }
+    }
+    if let Some(tap) = &cfg.taps.video {
+        let pt = cfg.codecs.video_pt.unwrap_or(VIDEO_PT);
+        build_video_recv_chain(&pipeline, tap.clone(), &recv_routes, video_session, pt)?;
+    }
+    if audio_recv_wanted(cfg) {
+        build_audio_recv_chain(&pipeline, cfg, &recv_routes, 0, cfg.codecs.audio_pt)?;
+    }
+    if cfg.bundle {
+        if (cfg.video_src.is_some() || cfg.audio_src.is_some())
+            && let Some(agent) = bundle_agent
+        {
+            let output = build_send_channel(
+                &pipeline,
+                &rtpbin,
+                0,
+                agent,
+                cfg.audio_rtcp_mux && cfg.video_rtcp_mux,
+                true,
+                &bytes,
+                "bundle",
+            )?;
+            send_channels.lock().insert(0, output);
+        }
+    } else {
+        if cfg.video_src.is_some() {
+            let output = build_send_channel(
+                &pipeline,
+                &rtpbin,
+                video_session,
+                agents.video.expect("video agent validated"),
+                cfg.video_rtcp_mux,
+                false,
+                &bytes,
+                "video",
+            )?;
+            send_channels.lock().insert(video_session, output);
+        }
+        if cfg.audio_src.is_some() {
+            let output = build_send_channel(
+                &pipeline,
+                &rtpbin,
+                0,
+                agents.audio.expect("audio agent validated"),
+                cfg.audio_rtcp_mux,
+                false,
+                &bytes,
+                "audio",
+            )?;
+            send_channels.lock().insert(0, output);
+        }
+    }
+    connect_rtpbin_pads(&rtpbin, recv_routes, send_channels.clone());
+
+    build_video_send_branch(&pipeline, cfg, send_channels.clone())?;
+    build_audio_send_branch(&pipeline, cfg, send_channels)?;
     set_ice_pipeline_playing(&pipeline)?;
 
     info!(
@@ -178,9 +294,270 @@ pub fn start_ice_media(cfg: &IceMediaConfig<'_>) -> Result<IceMediaHandle, GstSt
         audio_tx = cfg.audio_src.is_some(),
         audio_rx = audio_recv_wanted(cfg),
         video_tap = cfg.taps.video.is_some(),
+        bundle = cfg.bundle,
         "ice media started"
     );
     Ok(IceMediaHandle { pipeline, bytes })
+}
+
+/// rtpbin 的 PT→caps 映射: Opus 48k/2, H264 90k. 缺 clock-rate 时
+/// jitterbuffer 无法把 RTP 时间戳换算成 PTS.
+fn build_rtpbin(cfg: &IceMediaConfig<'_>) -> Result<gst::Element, GstStreamError> {
+    let rtpbin = make("rtpbin")?;
+    rtpbin.set_property("ntp-sync", true);
+    rtpbin.set_property("latency", 200u32);
+    let mut maps: std::collections::HashMap<(u32, u32), gst::Caps> =
+        std::collections::HashMap::new();
+    let video_session = if cfg.bundle { 0 } else { 1 };
+    if audio_wanted(cfg) {
+        maps.insert(
+            (0, cfg.codecs.audio_pt as u32),
+            rtp_caps("audio", cfg.codecs.audio_pt, 48000, "OPUS", Some(2)),
+        );
+    }
+    if let Some(pt) = cfg.codecs.video_pt.filter(|_| video_wanted(cfg)) {
+        maps.insert(
+            (video_session, pt as u32),
+            rtp_caps("video", pt, 90000, "H264", None),
+        );
+    }
+    rtpbin.connect("request-pt-map", false, move |values| {
+        let session = values[1].get::<u32>().ok()?;
+        let pt = values[2].get::<u32>().ok()?;
+        maps.get(&(session, pt)).map(|caps| caps.to_value())
+    });
+    Ok(rtpbin)
+}
+
+fn rtp_caps(
+    media: &str,
+    pt: u8,
+    clock_rate: u32,
+    encoding: &str,
+    channels: Option<i32>,
+) -> gst::Caps {
+    let mut s = gst::Structure::builder("application/x-rtp")
+        .field("media", media)
+        .field("payload", pt as i32)
+        .field("clock-rate", clock_rate as i32)
+        .field("encoding-name", encoding);
+    if let Some(channels) = channels {
+        s = s.field("channels", channels);
+    }
+    gst::Caps::builder_full().structure(s.build()).build()
+}
+
+/// 一路媒体的接收输入: nicesrc(1) → recv_rtp_sink; RTCP 按 mux 走同
+/// component 的混流, 或 component 2 → recv_rtcp_sink. 非 mux 的 RTCP
+/// 接收同时驱动 component 2 的 conncheck, 发送侧才能选中路径.
+fn build_receive_input(
+    pipeline: &gst::Pipeline,
+    rtpbin: &gst::Element,
+    agent: AgentPtr,
+    session: u32,
+    rtcp_mux: bool,
+    bytes: &Arc<AtomicBytes>,
+    what: &str,
+) -> Result<(), GstStreamError> {
+    let rtp = make_nice_element("nicesrc", agent, COMP)?;
+    install_byte_probe(&static_pad(&rtp, "src")?, bytes, false);
+    pipeline
+        .add(&rtp)
+        .map_err(|e| GstStreamError::Init(format!("add {what} RTP recv: {e}")))?;
+    let sink = request_rtpbin_pad(rtpbin, &format!("recv_rtp_sink_{session}"))?;
+    static_pad(&rtp, "src")?
+        .link(&sink)
+        .map_err(|e| GstStreamError::Link(format!("{what} nicesrc -> rtpbin: {e}")))?;
+
+    let rtcp_sink = request_rtpbin_pad(rtpbin, &format!("recv_rtcp_sink_{session}"))?;
+    if rtcp_mux {
+        // mux: RTCP 从 nicesrc(1) 混流里被 rtpsession 分出来; 这里只
+        // 请求空源建立 sync_src 路径, 不发数据.
+        let empty = make("appsrc")?;
+        empty.set_property("format", gst::Format::Time);
+        empty.set_property("is-live", true);
+        empty.set_property("caps", gst::Caps::builder("application/x-rtcp").build());
+        pipeline
+            .add(&empty)
+            .map_err(|e| GstStreamError::Init(format!("add {what} empty RTCP: {e}")))?;
+        static_pad(&empty, "src")?
+            .link(&rtcp_sink)
+            .map_err(|e| GstStreamError::Link(format!("{what} empty RTCP -> rtpbin: {e}")))?;
+    } else {
+        let rtcp = make_nice_element("nicesrc", agent, 2)?;
+        install_byte_probe(&static_pad(&rtcp, "src")?, bytes, false);
+        pipeline
+            .add(&rtcp)
+            .map_err(|e| GstStreamError::Init(format!("add {what} RTCP recv: {e}")))?;
+        static_pad(&rtcp, "src")?
+            .link(&rtcp_sink)
+            .map_err(|e| GstStreamError::Link(format!("{what} nicesrc(2) -> rtpbin: {e}")))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum SendRtpInput {
+    /// 非 BUNDLE: payloader 直接接 rtpbin.send_rtp_sink_N.
+    Pad(gst::Pad),
+    /// 真 BUNDLE: 多路 RTP 先进 rtpfunnel, 再共用 send_rtp_sink_0.
+    Funnel(gst::Element),
+}
+
+#[derive(Clone)]
+struct SendChannel {
+    /// payloader 接进来的 send_rtp_sink 请求 pad (非 BUNDLE) 或
+    /// rtpfunnel (BUNDLE).
+    rtp_input: SendRtpInput,
+    /// send_rtp_src + (mux 时) send_rtcp_src 汇合后进 nicesink(1).
+    funnel: gst::Element,
+}
+
+/// 一路媒体的发送输出: rtpbin send session + 通用 funnel. mux 时
+/// RTP/RTCP 都进 component 1; 非 mux 时 RTCP 单独走 nicesink(2).
+#[allow(clippy::too_many_arguments)]
+fn build_send_channel(
+    pipeline: &gst::Pipeline,
+    rtpbin: &gst::Element,
+    session: u32,
+    agent: AgentPtr,
+    rtcp_mux: bool,
+    bundle: bool,
+    bytes: &Arc<AtomicBytes>,
+    what: &str,
+) -> Result<SendChannel, GstStreamError> {
+    let rtp_sink = request_rtpbin_pad(rtpbin, &format!("send_rtp_sink_{session}"))?;
+    let funnel = make("funnel")?;
+    let sink = make_nice_sink(agent, COMP)?;
+    install_byte_probe(&static_pad(&sink, "sink")?, bytes, true);
+    add_and_sync(pipeline, &[&funnel, &sink])?;
+    link_chain(&[&funnel, &sink], &format!("{what} RTP funnel"))?;
+
+    let rtp_input = if bundle {
+        let rtp_funnel = make("rtpfunnel")?;
+        pipeline
+            .add(&rtp_funnel)
+            .map_err(|e| GstStreamError::Init(format!("add {what} rtpfunnel: {e}")))?;
+        static_pad(&rtp_funnel, "src")?
+            .link(&rtp_sink)
+            .map_err(|e| GstStreamError::Link(format!("{what} rtpfunnel -> rtpbin: {e}")))?;
+        rtp_funnel
+            .sync_state_with_parent()
+            .map_err(|e| GstStreamError::Link(format!("sync {what} rtpfunnel: {e}")))?;
+        SendRtpInput::Funnel(rtp_funnel)
+    } else {
+        SendRtpInput::Pad(rtp_sink)
+    };
+
+    let rtcp_src = request_rtpbin_pad(rtpbin, &format!("send_rtcp_src_{session}"))?;
+    if rtcp_mux {
+        let pad = funnel
+            .request_pad_simple("sink_%u")
+            .ok_or_else(|| GstStreamError::Link("funnel request sink pad failed".into()))?;
+        rtcp_src
+            .link(&pad)
+            .map_err(|e| GstStreamError::Link(format!("{what} RTCP -> funnel: {e}")))?;
+    } else {
+        let rtcp_sink = make_nice_sink(agent, 2)?;
+        install_byte_probe(&static_pad(&rtcp_sink, "sink")?, bytes, true);
+        pipeline
+            .add(&rtcp_sink)
+            .map_err(|e| GstStreamError::Init(format!("add {what} RTCP send: {e}")))?;
+        rtcp_src
+            .link(&static_pad(&rtcp_sink, "sink")?)
+            .map_err(|e| GstStreamError::Link(format!("{what} RTCP -> nicesink(2): {e}")))?;
+        rtcp_sink
+            .sync_state_with_parent()
+            .map_err(|e| GstStreamError::Link(format!("sync {what} RTCP sink: {e}")))?;
+    }
+    Ok(SendChannel { rtp_input, funnel })
+}
+
+fn connect_rtpbin_pads(
+    rtpbin: &gst::Element,
+    recv_routes: Arc<parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
+    send_channels: Arc<parking_lot::Mutex<std::collections::HashMap<u32, SendChannel>>>,
+) {
+    {
+        let recv_routes = recv_routes.clone();
+        let send_channels = send_channels.clone();
+        rtpbin.connect_pad_added(move |_bin, pad| {
+            route_rtpbin_pad(pad, &recv_routes, &send_channels);
+        });
+    }
+    // rtpbin 可能在 connect 之前就建好 send pad (请求 send_rtcp_src 时),
+    // pad-added 已经错过; 补扫一遍现有 pad.
+    for pad in rtpbin.pads() {
+        route_rtpbin_pad(&pad, &recv_routes, &send_channels);
+    }
+}
+
+fn route_rtpbin_pad(
+    pad: &gst::Pad,
+    recv_routes: &parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>,
+    send_channels: &parking_lot::Mutex<std::collections::HashMap<u32, SendChannel>>,
+) {
+    let name = pad.name();
+    if let Some((session, pt)) = parse_recv_pad(name.as_str()) {
+        let depay = recv_routes.lock().get(&(session, pt)).cloned();
+        let Some(depay) = depay else {
+            tracing::warn!(session, pt, pad = %name, "ice rtpbin: no depay for recv pad");
+            return;
+        };
+        let Some(sink) = depay.static_pad("sink") else {
+            tracing::warn!(depay = %depay.name(), "ice rtpbin: depay has no sink pad");
+            return;
+        };
+        if sink.is_linked() {
+            tracing::warn!(session, pt, "ice rtpbin: extra SSRC ignored");
+            return;
+        }
+        if let Err(e) = pad.link(&sink) {
+            tracing::warn!(error = %e, "ice rtpbin: link recv pad failed");
+            return;
+        }
+        let _ = depay.sync_state_with_parent();
+        return;
+    }
+    if let Some(session) = parse_send_rtp_pad(name.as_str()) {
+        let channel = send_channels.lock().get(&session).cloned();
+        let Some(channel) = channel else {
+            tracing::warn!(session, pad = %name, "ice rtpbin: no send channel");
+            return;
+        };
+        let Some(pad_sink) = channel.funnel.request_pad_simple("sink_%u") else {
+            tracing::warn!("ice rtpbin: funnel request pad failed");
+            return;
+        };
+        if let Err(e) = pad.link(&pad_sink) {
+            tracing::warn!(error = %e, "ice rtpbin: link send RTP pad failed");
+        }
+    }
+}
+
+fn parse_recv_pad(name: &str) -> Option<(u32, u32)> {
+    let mut parts = name.split('_');
+    if parts.next()? != "recv" || parts.next()? != "rtp" || parts.next()? != "src" {
+        return None;
+    }
+    let session = parts.next()?.parse().ok()?;
+    let _ssrc = parts.next()?.parse::<u32>().ok()?;
+    let pt = parts.next()?.parse().ok()?;
+    Some((session, pt))
+}
+
+fn parse_send_rtp_pad(name: &str) -> Option<u32> {
+    let mut parts = name.split('_');
+    if parts.next()? != "send" || parts.next()? != "rtp" || parts.next()? != "src" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+fn request_rtpbin_pad(rtpbin: &gst::Element, name: &str) -> Result<gst::Pad, GstStreamError> {
+    rtpbin
+        .request_pad_simple(name)
+        .ok_or_else(|| GstStreamError::Link(format!("rtpbin request {name} pad failed")))
 }
 
 /// 本端两路媒体各自的 ICE agent 裸指针; 校验后传给各建链 helper.
@@ -200,10 +577,18 @@ impl IceAgents {
 }
 
 fn validate_ice_config(cfg: &IceMediaConfig<'_>, agents: IceAgents) -> Result<(), GstStreamError> {
-    if cfg.video_src.is_none() && !audio_wanted(cfg) {
+    if !video_wanted(cfg) && !audio_wanted(cfg) {
         return Err(GstStreamError::InvalidConfig(
             "ice media: nothing to send or receive".into(),
         ));
+    }
+    if cfg.bundle {
+        ensure_agent(
+            video_wanted(cfg) || audio_wanted(cfg),
+            agents.video.or(agents.audio),
+            "bundle",
+        )?;
+        return Ok(());
     }
     ensure_agent(video_wanted(cfg), agents.video, "video")?;
     ensure_agent(audio_wanted(cfg), agents.audio, "audio")?;
@@ -227,28 +612,57 @@ fn ensure_agent(wanted: bool, agent: Option<AgentPtr>, what: &str) -> Result<(),
     Ok(())
 }
 
-fn build_receive_branches(
+/// 视频接收解码链: rtpbin 动态 src → rtph264depay → h264parse →
+/// avdec_h264 → videoconvert → appsink(RGBA tap). depay 注册到
+/// (session, pt) 路由, 由 rtpbin pad-added 链接.
+fn build_video_recv_chain(
+    pipeline: &gst::Pipeline,
+    tap: VideoFrameSink,
+    routes: &Arc<parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
+    session: u32,
+    pt: u8,
+) -> Result<(), GstStreamError> {
+    let depay = make("rtph264depay")?;
+    let parse = make("h264parse")?;
+    let dec = make("avdec_h264")?;
+    let conv = make("videoconvert")?;
+    let sink = video_tap_appsink(tap);
+    let refs = [&depay, &parse, &dec, &conv, &sink];
+    add_and_sync(pipeline, &refs)?;
+    link_chain(&refs, "ice video receive")?;
+    routes.lock().insert((session, pt as u32), depay);
+    Ok(())
+}
+
+/// 音频接收链: rtpbin 动态 src → rtpopusdepay → opusdec → audioconvert →
+/// audioresample → tee → [alsasink(device)] 与/或 [S16LE appsink tap].
+fn build_audio_recv_chain(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
-    agents: IceAgents,
-    bytes: &Arc<AtomicBytes>,
+    routes: &Arc<parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
+    session: u32,
+    pt: u8,
 ) -> Result<(), GstStreamError> {
-    if let Some(tap) = &cfg.taps.video {
-        build_video_recv(
-            pipeline,
-            agents.video.expect("video agent validated"),
-            tap.clone(),
-            bytes,
-        )?;
+    let depay = make("rtpopusdepay")?;
+    let dec = make("opusdec")?;
+    let conv = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let tee = make("tee")?;
+    let playback = build_audio_playback_branch(cfg)?;
+    let tap = build_audio_tap_branch(cfg)?;
+
+    let mut refs = vec![&depay, &dec, &conv, &resample, &tee];
+    if let Some(playback) = &playback {
+        refs.extend(playback.iter());
     }
-    if audio_recv_wanted(cfg) {
-        build_audio_recv(
-            pipeline,
-            agents.audio.expect("audio agent validated"),
-            cfg,
-            bytes,
-        )?;
+    if let Some(tap) = &tap {
+        refs.extend(tap.iter());
     }
+    add_and_sync(pipeline, &refs)?;
+    link_chain(&[&depay, &dec, &conv, &resample, &tee], "ice audio receive")?;
+    link_tee_optional(&tee, playback.as_deref(), "ice audio playback branch")?;
+    link_tee_optional(&tee, tap.as_deref(), "ice audio tap branch")?;
+    routes.lock().insert((session, pt as u32), depay);
     Ok(())
 }
 
@@ -265,23 +679,27 @@ fn weak_pipeline(pipeline: &gst::Pipeline) -> gst::glib::WeakRef<gst::Pipeline> 
 fn build_video_send_branch(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
-    agents: IceAgents,
-    bytes: &Arc<AtomicBytes>,
+    send_channels: Arc<parking_lot::Mutex<std::collections::HashMap<u32, SendChannel>>>,
 ) -> Result<(), GstStreamError> {
     let Some(source) = &cfg.video_src else {
         return Ok(());
     };
     info!(video_src = %source.label(), "ice media: video send branch");
-    let agent = agents.video.expect("video agent validated");
     let max_width = cfg.max_width;
     let pt = cfg.codecs.video_pt.unwrap_or(VIDEO_PT);
+    let session = if cfg.bundle { 0 } else { 1 };
     let pipeline_cb = weak_pipeline(pipeline);
-    let bytes_cb = bytes.clone();
+    let channels = send_channels.clone();
     let on_pad = move |pad: gst::Pad| {
         let pipeline = pipeline_cb
             .upgrade()
             .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
-        link_video_send(&pipeline, &pad, agent, max_width, pt, &bytes_cb)
+        let channel = channels
+            .lock()
+            .get(&session)
+            .cloned()
+            .ok_or_else(|| GstStreamError::Init("video send channel missing".into()))?;
+        link_video_send(&pipeline, &pad, channel, max_width, pt)
     };
     match source {
         TrackSource::File(path) => {
@@ -307,22 +725,25 @@ fn build_video_send_branch(
 fn build_audio_send_branch(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
-    agents: IceAgents,
-    bytes: &Arc<AtomicBytes>,
+    send_channels: Arc<parking_lot::Mutex<std::collections::HashMap<u32, SendChannel>>>,
 ) -> Result<(), GstStreamError> {
     let Some(source) = &cfg.audio_src else {
         return Ok(());
     };
     info!(audio_src = %source.label(), "ice media: audio send branch");
-    let agent = agents.audio.expect("audio agent validated");
     let pt = cfg.codecs.audio_pt;
     let pipeline_cb = weak_pipeline(pipeline);
-    let bytes_cb = bytes.clone();
+    let channels = send_channels.clone();
     let on_pad = move |pad: gst::Pad| {
         let pipeline = pipeline_cb
             .upgrade()
             .ok_or_else(|| GstStreamError::Init("pipeline already dropped".into()))?;
-        link_audio_send(&pipeline, &pad, agent, pt, &bytes_cb)
+        let channel = channels
+            .lock()
+            .get(&0)
+            .cloned()
+            .ok_or_else(|| GstStreamError::Init("audio send channel missing".into()))?;
+        link_audio_send(&pipeline, &pad, channel, pt)
     };
     match source {
         TrackSource::Mic => {
@@ -357,97 +778,6 @@ fn audio_recv_wanted(cfg: &IceMediaConfig<'_>) -> bool {
         AudioRecv::Alsa(_) | AudioRecv::Auto => true,
         AudioRecv::TapOnly => cfg.taps.audio.is_some(),
     }
-}
-
-/// 视频收: nicesrc(1) → rtph264depay → h264parse → avdec_h264 →
-/// videoconvert → appsink(RGBA tap). 链名表与 ingest/track.rs 的
-/// video_chain_names(H264) 一致; appsink 配置照搬其 build_video_appsink
-/// (max-buffers=2, drop, sync=false — 慢消费者丢帧不积压).
-///
-/// # Arguments
-///
-/// * `pipeline`: 目标管线
-/// * `agent`: 共享 NiceAgent 指针
-/// * `tap`: 视频帧回调
-/// * `bytes`: 字节计数器 (probe 挂 nicesrc src pad, 记 rx)
-///
-/// returns: Result<(), GstStreamError>
-///
-/// # Examples
-///
-/// ```
-///
-/// ```
-fn build_video_recv(
-    pipeline: &gst::Pipeline,
-    agent: AgentPtr,
-    tap: VideoFrameSink,
-    bytes: &Arc<AtomicBytes>,
-) -> Result<(), GstStreamError> {
-    let src = make_nice_element("nicesrc", agent, COMP)?;
-    let depay = make("rtph264depay")?;
-    let parse = make("h264parse")?;
-    let dec = make("avdec_h264")?;
-    let conv = make("videoconvert")?;
-    let sink = video_tap_appsink(tap);
-    let refs = [&src, &depay, &parse, &dec, &conv, &sink];
-    add_and_sync(pipeline, &refs)?;
-    link_chain(&refs, "ice video receive")?;
-    install_byte_probe(&static_pad(&src, "src")?, bytes, false);
-    Ok(())
-}
-
-/// 音频收: nicesrc(2) → rtpopusdepay → opusdec → audioconvert →
-/// audioresample → tee → [alsasink(device)] 与/或 [S16LE appsink tap].
-/// TapOnly/Alsa 都建 tap 支路 (只要 taps.audio 有值); 支路两桃都缺时整路
-/// 不建 (调用前 audio_recv_wanted 已拦截). tap appsink 配置照搬
-/// ingest/track.rs 的 build_audio_appsink (max-buffers=8, drop, sync=false).
-///
-/// # Arguments
-///
-/// * `pipeline`: 目标管线
-/// * `agent`: 共享 NiceAgent 指针
-/// * `cfg`: 媒体配置 (audio_recv 决定 alsasink, taps.audio 决定 tap)
-/// * `bytes`: 字节计数器 (probe 挂 nicesrc src pad, 记 rx)
-///
-/// returns: Result<(), GstStreamError>
-///
-/// # Examples
-///
-/// ```
-///
-/// ```
-fn build_audio_recv(
-    pipeline: &gst::Pipeline,
-    agent: AgentPtr,
-    cfg: &IceMediaConfig<'_>,
-    bytes: &Arc<AtomicBytes>,
-) -> Result<(), GstStreamError> {
-    let src = make_nice_element("nicesrc", agent, COMP)?;
-    let depay = make("rtpopusdepay")?;
-    let dec = make("opusdec")?;
-    let conv = make("audioconvert")?;
-    let resample = make("audioresample")?;
-    let tee = make("tee")?;
-    let playback = build_audio_playback_branch(cfg)?;
-    let tap = build_audio_tap_branch(cfg)?;
-
-    let mut refs = vec![&src, &depay, &dec, &conv, &resample, &tee];
-    if let Some(playback) = &playback {
-        refs.extend(playback.iter());
-    }
-    if let Some(tap) = &tap {
-        refs.extend(tap.iter());
-    }
-    add_and_sync(pipeline, &refs)?;
-    link_chain(
-        &[&src, &depay, &dec, &conv, &resample, &tee],
-        "ice audio receive",
-    )?;
-    link_tee_optional(&tee, playback.as_deref(), "ice audio playback branch")?;
-    link_tee_optional(&tee, tap.as_deref(), "ice audio tap branch")?;
-    install_byte_probe(&static_pad(&src, "src")?, bytes, false);
-    Ok(())
 }
 
 /// 播放支路: queue → alsasink(device) 或平台默认 autoaudiosink.
@@ -523,20 +853,41 @@ fn link_tee_optional(
 fn link_video_send(
     pipeline: &gst::Pipeline,
     raw_pad: &gst::Pad,
-    agent: AgentPtr,
+    channel: SendChannel,
     max_width: u32,
     pt: u8,
-    bytes: &Arc<AtomicBytes>,
 ) -> Result<(), GstStreamError> {
-    let cap = (max_width > 0).then_some(max_width);
-    let mut chain = video_source_branch(cap)?;
+    let capacity = (max_width > 0).then_some(max_width);
+    let mut chain = video_source_branch(capacity)?;
     let pay = make("rtph264pay")?;
     pay.set_property("pt", pt as u32);
     pay.set_property("config-interval", 1i32);
-    let sink = make_nice_sink(agent, COMP)?;
-    install_byte_probe(&static_pad(&sink, "sink")?, bytes, true);
-    chain.extend([pay, sink]);
-    plug_chain(pipeline, raw_pad, &chain, "ice video send")
+    chain.push(pay);
+    plug_chain(pipeline, raw_pad, &chain, "ice video send")?;
+    link_send_input(&chain, &channel, "ice video")?;
+    Ok(())
+}
+
+fn link_send_input(
+    chain: &[gst::Element],
+    channel: &SendChannel,
+    what: &str,
+) -> Result<(), GstStreamError> {
+    let src = static_pad(chain.last().expect("payloader"), "src")?;
+    match &channel.rtp_input {
+        SendRtpInput::Pad(pad) => src
+            .link(pad)
+            .map(|_| ())
+            .map_err(|e| GstStreamError::Link(format!("{what} pay -> rtpbin: {e}"))),
+        SendRtpInput::Funnel(funnel) => {
+            let sink = funnel.request_pad_simple("sink_%u").ok_or_else(|| {
+                GstStreamError::Link(format!("{what} rtpfunnel request pad failed"))
+            })?;
+            src.link(&sink)
+                .map(|_| ())
+                .map_err(|e| GstStreamError::Link(format!("{what} pay -> rtpfunnel: {e}")))
+        }
+    }
 }
 
 /// 音频发: 源支路 (queue → audioconvert → audioresample) →
@@ -560,9 +911,8 @@ fn link_video_send(
 fn link_audio_send(
     pipeline: &gst::Pipeline,
     raw_pad: &gst::Pad,
-    agent: AgentPtr,
+    channel: SendChannel,
     pt: u8,
-    bytes: &Arc<AtomicBytes>,
 ) -> Result<(), GstStreamError> {
     let mut chain = audio_source_branch()?;
     // Opus 定死 48kHz/stereo; capsfilter 强制输出格式, 不依赖源采样率
@@ -578,10 +928,10 @@ fn link_audio_send(
     let enc = make("opusenc")?;
     let pay = make("rtpopuspay")?;
     pay.set_property("pt", pt as u32);
-    let sink = make_nice_sink(agent, COMP)?;
-    install_byte_probe(&static_pad(&sink, "sink")?, bytes, true);
-    chain.extend([caps, enc, pay, sink]);
-    plug_chain(pipeline, raw_pad, &chain, "ice audio send")
+    chain.extend([caps, enc, pay]);
+    plug_chain(pipeline, raw_pad, &chain, "ice audio send")?;
+    link_send_input(&chain, &channel, "ice audio")?;
+    Ok(())
 }
 
 /// 建 nicesink/nicesrc 并注入共享 NiceAgent.
@@ -679,7 +1029,10 @@ fn video_tap_appsink(sink: VideoFrameSink) -> gst::Element {
         )
         .max_buffers(2u32)
         .drop(true)
-        .sync(false)
+        // sync=true: 按 rtpbin 用 RTCP SR 算出的 PTS 渲染, 音频/视频共用
+        // 同一 pipeline clock, 唇音同步才成立. drop+max-buffers 仍保证慢
+        // 消费者只丢旧帧不积压.
+        .sync(true)
         .build();
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -1038,5 +1391,406 @@ mod tests {
         println!("ice_media component2: nicesink(2)/nicesrc(2) both delivered");
 
         pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    /// 生产 ICE 媒体管线 (rtpbin 收 + 动态 depay) 的双端环回: A 用
+    /// start_ice_media 收看, B 用 nicesink(1) 发 H264. 覆盖 component 2
+    /// RTCP 空源/接收与 rtpbin 动态 pad 路由.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_ice_media_receives_video_through_rtpbin() {
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+        {
+            tracing::warn!("nicesrc/nicesink/rtpbin not available, skipping test");
+            return;
+        }
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 2,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 2,
+        }) else {
+            return;
+        };
+
+        let frames = Arc::new(AtomicU64::new(0));
+        let tap: VideoFrameSink = {
+            let frames = frames.clone();
+            Arc::new(parking_lot::Mutex::new(move |_f: RawVideoFrame| {
+                frames.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: None,
+            video_src: None,
+            audio_src: None,
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio_pt: 111,
+                video_pt: Some(96),
+            },
+            max_width: 0,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: false,
+            bundle: false,
+            taps: RawTaps {
+                video: Some(tap),
+                audio: None,
+            },
+        })
+        .expect("ice media starts");
+
+        // B: component 2 裸接 (回应 conncheck/RTCP), component 1 发 H264.
+        b.attach_recv_on(2, |_| {}).await.unwrap();
+        let sender = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 \
+             ! x264enc tune=zerolatency ! rtph264pay name=pay pt=96",
+        )
+        .expect("sender parses")
+        .downcast::<gst::Pipeline>()
+        .expect("sender pipeline");
+        let pay = sender.by_name("pay").expect("pay");
+        let sink = make_nice_sink(AgentPtr(b.raw_agent()), COMP).unwrap();
+        sender.add(&sink).unwrap();
+        pay.link(&sink).unwrap();
+        sender.set_state(gst::State::Playing).unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while frames.load(Ordering::Relaxed) <= 5 {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no decoded frames through ICE rtpbin");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        sender.set_state(gst::State::Null).ok();
+        media.stop();
+    }
+
+    /// 生产发送链的 SR: A 的 rtpbin send session 输出 RTP+RTCP, 经
+    /// funnel 进 nicesink(1); B 裸收必须同时看到 PT=96 的 RTP 和 PT=200
+    /// 的 RTCP SR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_ice_media_sends_rtcp_sr_with_mux() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+        {
+            tracing::warn!("nicesrc/nicesink/rtpbin not available, skipping test");
+            return;
+        }
+        let file = std::path::PathBuf::from("../../assets/oceans.mp4");
+
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 1,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 1,
+        }) else {
+            return;
+        };
+
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: None,
+            video_src: Some(TrackSource::File(file)),
+            audio_src: None,
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio_pt: 111,
+                video_pt: Some(96),
+            },
+            max_width: 320,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: true,
+            bundle: false,
+            taps: RawTaps {
+                video: None,
+                audio: None,
+            },
+        })
+        .expect("ice media starts");
+
+        let got = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let got_cb = got.clone();
+        b.attach_recv(move |data| {
+            got_cb.lock().push(data.to_vec());
+        })
+        .await
+        .unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let (rtp, sr) = {
+                let packets = got.lock();
+                (
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && (p[1] & 0x7f) == 96)
+                        .count(),
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && p[1] == 200)
+                        .count(),
+                )
+            };
+            if rtp > 5 && sr > 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no RTP/SR received: rtp={rtp} sr={sr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        media.stop();
+    }
+
+    /// 对端 RTCP PLI → 同一 rtpbin session 的 send 侧 → x264enc 立即出
+    /// 关键帧. B 先收 RTP 拿 A 的 SSRC, 再发 PLI, 断言随后的包里有 IDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ice_rtcp_pli_forces_keyframe() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+        {
+            tracing::warn!("nicesrc/nicesink/rtpbin not available, skipping test");
+            return;
+        }
+        let file = std::path::PathBuf::from("../../assets/oceans.mp4");
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 1,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 1,
+        }) else {
+            return;
+        };
+
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: None,
+            video_src: Some(TrackSource::File(file)),
+            audio_src: None,
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio_pt: 111,
+                video_pt: Some(96),
+            },
+            max_width: 320,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: true,
+            bundle: false,
+            taps: RawTaps {
+                video: None,
+                audio: None,
+            },
+        })
+        .expect("ice media starts");
+
+        let packets = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let packets_cb = packets.clone();
+        b.attach_recv(move |data| {
+            packets_cb.lock().push(data.to_vec());
+        })
+        .await
+        .unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        // 等首个 RTP, 取 A 的 SSRC; PLI 的 media SSRC 必须指向它.
+        let ssrc = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let found = packets
+                    .lock()
+                    .iter()
+                    .find(|p| p.len() >= 12 && (p[1] & 0x7f) == 96)
+                    .map(|p| u32::from_be_bytes([p[8], p[9], p[10], p[11]]));
+                if let Some(ssrc) = found {
+                    break ssrc;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("no RTP from A");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let start = packets.lock().len();
+
+        // RTCP PLI: V=2, PT=206, length=2, sender SSRC, media SSRC.
+        let mut pli = vec![0x81, 0xCE, 0x00, 0x02];
+        pli.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        pli.extend_from_slice(&ssrc.to_be_bytes());
+        b.send(&pli).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let keyframe = {
+                let packets = packets.lock();
+                packets[start.min(packets.len())..].iter().any(|p| {
+                    if p.len() < 14 || (p[1] & 0x7f) != 96 {
+                        return false;
+                    }
+                    let nal = p[12] & 0x1f;
+                    nal == 5
+                        || (nal == 28 && p.len() > 13 && (p[13] & 0x1f) == 5 && (p[13] & 0x80) != 0)
+                })
+            };
+            if keyframe {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("PLI did not force a keyframe");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        media.stop();
+    }
+
+    /// 真 BUNDLE 发送: 音视频同一 agent/component 1, 一个 rtpbin
+    /// session 0, 两路 RTP 经 rtpfunnel 合流, RTCP SR 也走同一 5-tuple.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bundle_sends_audio_video_and_sr_on_one_transport() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+            || gst::ElementFactory::find("rtpfunnel").is_none()
+        {
+            tracing::warn!("bundle elements missing, skipping test");
+            return;
+        }
+        let file = std::path::PathBuf::from("../../assets/oceans.mp4");
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 1,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 1,
+        }) else {
+            return;
+        };
+
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: Some(&a),
+            video_src: Some(TrackSource::File(file.clone())),
+            audio_src: Some(TrackSource::File(file)),
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio_pt: 111,
+                video_pt: Some(96),
+            },
+            max_width: 320,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: true,
+            bundle: true,
+            taps: RawTaps {
+                video: None,
+                audio: None,
+            },
+        })
+        .expect("bundle media starts");
+
+        let packets = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let packets_cb = packets.clone();
+        b.attach_recv(move |data| {
+            packets_cb.lock().push(data.to_vec());
+        })
+        .await
+        .unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (video, audio, sr) = {
+                let packets = packets.lock();
+                (
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && (p[1] & 0x7f) == 96)
+                        .count(),
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && (p[1] & 0x7f) == 111)
+                        .count(),
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && p[1] == 200)
+                        .count(),
+                )
+            };
+            if video > 5 && audio > 5 && sr > 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("bundle transport incomplete: video={video} audio={audio} sr={sr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        media.stop();
     }
 }

@@ -40,7 +40,7 @@ use crate::GstStreamError;
 use crate::gstutil::{add_and_sync, disable_sink_async, leaky_queue, link_chain, make, static_pad};
 use ipcam_core::{AudioCodec, VideoCodec};
 
-use super::config::RtpRecvConfig;
+use super::config::{RtpRecvConfig, SipRecvConfig};
 
 /// RTP 接收器句柄.
 #[derive(Debug, Clone)]
@@ -117,8 +117,27 @@ pub fn start_rtp_receiver(cfg: RtpRecvConfig) -> Result<RtpReceiver, GstStreamEr
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(crate::PktStats::default());
 
+    let rtpbin = match cfg.sip.as_ref() {
+        Some(sip) => {
+            let rtpbin = build_rtpbin(&cfg, sip)?;
+            pipeline
+                .add(&rtpbin)
+                .map_err(|e| GstStreamError::Init(format!("add rtpbin: {e}")))?;
+            Some(rtpbin)
+        }
+        None => None,
+    };
     let mux = build_record_mux(&pipeline, cfg.path.as_deref())?;
-    let src_pads = build_media_tracks(&pipeline, mux.as_ref(), &cfg, stats.clone())?;
+    let (src_pads, routes) = build_media_tracks(
+        &pipeline,
+        mux.as_ref(),
+        &cfg,
+        stats.clone(),
+        rtpbin.as_ref(),
+    )?;
+    if let Some(rtpbin) = rtpbin.as_ref() {
+        link_rtpbin_output(rtpbin, &routes);
+    }
     spawn_bus_watchdog(&pipeline, stop_flag.clone())?;
     spawn_stats_reporter(stats.clone(), stop_flag.clone());
 
@@ -155,39 +174,155 @@ fn build_record_mux(
     Ok(Some(mux))
 }
 
-/// 按配置建立视频/音频接收轨, 返回各 udpsrc 的 src pad (stop 时注入 EOS).
+/// 建 rtpbin 并接好 request-pt-map. 收端只需要 PT→caps 映射: rtpbin
+/// 用 clock-rate 把 RTP 时间戳换算成 PTS, 缺了视频 90000 会算错.
+fn build_rtpbin(cfg: &RtpRecvConfig, sip: &SipRecvConfig) -> Result<gst::Element, GstStreamError> {
+    let rtpbin = make("rtpbin")?;
+    rtpbin.set_property("ntp-sync", sip.ntp_sync);
+    // 1.24/1.28 默认 false, 必须显式开; RTCP SR 才能参与音画对齐.
+    if sip.latency_ms > 0 {
+        rtpbin.set_property("latency", sip.latency_ms);
+    }
+    rtpbin.set_property("do-sync-event", true);
+
+    let mut maps: std::collections::HashMap<(u32, u32), gst::Caps> =
+        std::collections::HashMap::new();
+    let video_session = if sip.bundle { 0 } else { 1 };
+    if let Some((_, codec)) = cfg.audio {
+        maps.insert(
+            (0, sip.audio_pt as u32),
+            rtp_caps("audio", sip.audio_pt, 8000, codec.rtpmap_name(), Some(1)),
+        );
+    }
+    if let Some((_, codec)) = cfg.video {
+        let names = video_codec_names(codec)?;
+        maps.insert(
+            (video_session, sip.video_pt as u32),
+            rtp_caps("video", sip.video_pt, 90000, names.encoding, None),
+        );
+    }
+    let maps = Arc::new(maps);
+    rtpbin.connect("request-pt-map", false, move |values| {
+        let session = values[1].get::<u32>().ok()?;
+        let pt = values[2].get::<u32>().ok()?;
+        maps.get(&(session, pt)).map(|caps| caps.to_value())
+    });
+    Ok(rtpbin)
+}
+
+fn rtp_caps(
+    media: &str,
+    pt: u8,
+    clock_rate: u32,
+    encoding: &str,
+    channels: Option<i32>,
+) -> gst::Caps {
+    let mut s = gst::Structure::builder("application/x-rtp")
+        .field("media", media)
+        .field("payload", pt as i32)
+        .field("clock-rate", clock_rate as i32)
+        .field("encoding-name", encoding);
+    if let Some(channels) = channels {
+        s = s.field("channels", channels);
+    }
+    gst::Caps::builder_full().structure(s.build()).build()
+}
+
+/// 按配置建立视频/音频接收轨, 返回各 udpsrc 的 src pad (stop 时注入 EOS)
+/// 和 rtpbin 动态 pad 的 (session, pt) → depay 路由.
+type RtpBinRoutes = Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>;
+
 fn build_media_tracks(
     pipeline: &gst::Pipeline,
     mux: Option<&gst::Element>,
     cfg: &RtpRecvConfig,
     stats: Arc<crate::PktStats>,
-) -> Result<Vec<gst::Pad>, GstStreamError> {
+    rtpbin: Option<&gst::Element>,
+) -> Result<(Vec<gst::Pad>, RtpBinRoutes), GstStreamError> {
     let mut src_pads = Vec::new();
+    let routes: RtpBinRoutes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let sip = cfg.sip.as_ref();
+    let video_session = match sip {
+        Some(sip) if sip.bundle => 0,
+        _ => 1,
+    };
     if let Some((port, codec)) = cfg.video {
-        src_pads.push(build_video_track(
-            pipeline,
-            mux,
-            cfg.playback,
-            cfg.video_tap.as_ref(),
-            cfg.tap_max_width,
-            cfg.video_socket.as_ref(),
-            port,
-            codec,
-            stats.clone(),
-        )?);
+        let head = match (sip, rtpbin) {
+            (Some(sip), Some(rtpbin)) => {
+                let names = video_codec_names(codec)?;
+                let head = build_rtpbin_video_head(
+                    pipeline,
+                    rtpbin,
+                    cfg,
+                    sip,
+                    video_session,
+                    &names,
+                    stats.clone(),
+                )?;
+                if let Ok(mut map) = routes.lock() {
+                    map.insert((video_session, sip.video_pt as u32), head.depay.clone());
+                }
+                head
+            }
+            _ => build_video_head(
+                cfg.video_socket.as_ref(),
+                port,
+                &video_codec_names(codec)?,
+                stats.clone(),
+            )?,
+        };
+        link_and_collect_video(pipeline, mux, cfg, codec, head, &mut src_pads)?;
     }
     if let Some((port, codec)) = cfg.audio {
-        src_pads.push(build_audio_track(
-            pipeline,
-            mux,
-            cfg.playback,
-            cfg.audio_socket.as_ref(),
-            port,
-            codec,
-            stats,
-        )?);
+        let head = match (sip, rtpbin) {
+            (Some(sip), Some(rtpbin)) => {
+                let names = audio_codec_names(codec)?;
+                let head =
+                    build_rtpbin_audio_head(pipeline, rtpbin, cfg, sip, 0, &names, stats.clone())?;
+                if let Ok(mut map) = routes.lock() {
+                    map.insert((0, sip.audio_pt as u32), head.depay.clone());
+                }
+                head
+            }
+            _ => build_audio_head(
+                cfg.audio_socket.as_ref(),
+                port,
+                codec,
+                &audio_codec_names(codec)?,
+                stats.clone(),
+            )?,
+        };
+        link_and_collect_audio(pipeline, mux, cfg, codec, head, &mut src_pads)?;
     }
-    Ok(src_pads)
+    Ok((src_pads, routes))
+}
+
+fn link_and_collect_video(
+    pipeline: &gst::Pipeline,
+    mux: Option<&gst::Element>,
+    cfg: &RtpRecvConfig,
+    codec: VideoCodec,
+    head: VideoHead,
+    src_pads: &mut Vec<gst::Pad>,
+) -> Result<(), GstStreamError> {
+    let names = video_codec_names(codec)?;
+    link_video_outputs(pipeline, mux, cfg, &head, &names)?;
+    src_pads.push(head.src_pad.clone());
+    Ok(())
+}
+
+fn link_and_collect_audio(
+    pipeline: &gst::Pipeline,
+    mux: Option<&gst::Element>,
+    cfg: &RtpRecvConfig,
+    codec: AudioCodec,
+    head: AudioHead,
+    src_pads: &mut Vec<gst::Pad>,
+) -> Result<(), GstStreamError> {
+    let names = audio_codec_names(codec)?;
+    link_audio_outputs(pipeline, mux, cfg, &head, &names)?;
+    src_pads.push(head.src_pad.clone());
+    Ok(())
 }
 
 /// 后台读 bus, 遇到 EOS/Error 或 stop 置位后退出.
@@ -357,28 +492,22 @@ fn build_video_tap_branch(
 /// `socket`: Some 时 udpsrc 复用该 socket (对称 RTP 共享), 忽略 port.
 /// `tap_max_width`: tap 分支显示限宽, 透传给 `build_video_tap_branch`.
 /// 返回 udpsrc 的 src pad (stop 时注入 EOS 用)
-#[allow(clippy::too_many_arguments)]
-fn build_video_track(
+fn link_video_outputs(
     pipeline: &gst::Pipeline,
     mux: Option<&gst::Element>,
-    playback: bool,
-    tap: Option<&crate::VideoFrameSink>,
-    tap_max_width: Option<u32>,
-    socket: Option<&crate::SharedUdpSocket>,
-    port: u16,
-    codec: VideoCodec,
-    stats: Arc<crate::PktStats>,
-) -> Result<gst::Pad, GstStreamError> {
-    let names = video_codec_names(codec)?;
-    let head = build_video_head(socket, port, &names, stats)?;
-
+    cfg: &RtpRecvConfig,
+    head: &VideoHead,
+    names: &VideoCodecNames,
+) -> Result<(), GstStreamError> {
+    let playback = cfg.playback;
+    let tap = cfg.video_tap.as_ref();
     // tap 优先于 autovideosink: tap=Some 时即使 playback=true 视频也走
     // appsink 回调分支, 不弹独立窗口 (GUI 嵌不进 autovideosink)
     match (mux, playback || tap.is_some()) {
-        (Some(mux), false) => link_video_record_only(pipeline, &head, mux)?,
-        (None, true) => link_video_play_only(pipeline, &head, names.decode, tap, tap_max_width)?,
+        (Some(mux), false) => link_video_record_only(pipeline, head, mux)?,
+        (None, true) => link_video_play_only(pipeline, head, names.decode, tap, cfg.tap_max_width)?,
         (Some(mux), true) => {
-            link_video_tee(pipeline, &head, mux, names.decode, tap, tap_max_width)?
+            link_video_tee(pipeline, head, mux, names.decode, tap, cfg.tap_max_width)?
         }
         (None, false) => {
             return Err(GstStreamError::InvalidConfig(
@@ -387,8 +516,14 @@ fn build_video_track(
         }
     }
 
-    info!(port, codec = ?codec, record = mux.is_some(), playback, tap = tap.is_some(), "video receive track linked");
-    Ok(head.src_pad)
+    info!(
+        record = mux.is_some(),
+        playback,
+        tap = tap.is_some(),
+        direct = head.direct,
+        "video receive track linked"
+    );
+    Ok(())
 }
 
 struct VideoCodecNames {
@@ -422,11 +557,17 @@ fn video_codec_names(codec: VideoCodec) -> Result<VideoCodecNames, GstStreamErro
 }
 
 struct VideoHead {
-    udpsrc: gst::Element,
+    /// RTP udpsrc (统计/EOS 都在它的 src pad 上).
+    source: gst::Element,
+    /// 额外输入源: 非 mux 的 RTCP udpsrc, 或 mux 时占位的空 appsrc.
+    extra_sources: Vec<gst::Element>,
     depay: gst::Element,
     parse: gst::Element,
     bs: gst::Element,
     src_pad: gst::Pad,
+    /// true = source 直接连 depay (旧路径); false = source 先进 rtpbin,
+    /// depay 由 rtpbin 动态 src pad 驱动.
+    direct: bool,
 }
 
 fn build_video_head(
@@ -470,12 +611,204 @@ fn build_video_head(
     });
 
     Ok(VideoHead {
-        udpsrc,
+        source: udpsrc,
+        extra_sources: Vec::new(),
         depay,
         parse,
         bs,
         src_pad,
+        direct: true,
     })
+}
+
+/// rtpbin 接收路径的视频头: udpsrc → recv_rtp_sink_<session>, depay 等
+/// 由 rtpbin 动态 src pad 驱动 (link_video_* 只连 depay 之后).
+fn build_rtpbin_video_head(
+    pipeline: &gst::Pipeline,
+    rtpbin: &gst::Element,
+    cfg: &RtpRecvConfig,
+    sip: &SipRecvConfig,
+    session: u32,
+    names: &VideoCodecNames,
+    stats: Arc<crate::PktStats>,
+) -> Result<VideoHead, GstStreamError> {
+    let (port, _) = cfg.video.expect("video validated");
+    let udpsrc = make("udpsrc")?;
+    udpsrc.set_property(
+        "caps",
+        gst::Caps::builder("application/x-rtp")
+            .field("media", "video")
+            .build(),
+    );
+    apply_shared_socket(&udpsrc, cfg.video_socket.as_ref(), port);
+    let src_pad = static_pad(&udpsrc, "src")?;
+    src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+        stats.video_pkts.fetch_add(1, Ordering::Relaxed);
+        gst::PadProbeReturn::Ok
+    });
+    let sink = request_rtpbin_pad(rtpbin, &format!("recv_rtp_sink_{session}"))?;
+    pipeline
+        .add(&udpsrc)
+        .map_err(|e| GstStreamError::Init(format!("add video rtp source: {e}")))?;
+    src_pad
+        .link(&sink)
+        .map_err(|e| GstStreamError::Link(format!("video udpsrc -> rtpbin: {e}")))?;
+    let rtcp = attach_rtcp_input(
+        pipeline,
+        rtpbin,
+        session,
+        sip.video_rtcp_socket.as_ref(),
+        sip.video_rtcp_mux,
+    )?;
+
+    let depay = make(names.depay)?;
+    let parse = make(names.parse)?;
+    let bs = make("capsfilter")?;
+    bs.set_property(
+        "caps",
+        gst::Caps::builder(names.media_type)
+            .field("stream-format", "byte-stream")
+            .build(),
+    );
+    Ok(VideoHead {
+        source: udpsrc,
+        extra_sources: rtcp.into_iter().collect(),
+        depay,
+        parse,
+        bs,
+        src_pad,
+        direct: false,
+    })
+}
+
+/// 把 rtpbin 动态 src pad 接到 depay. rtpbin 的 recv_rtp_src 是 sometimes
+/// pad, 首包到达才出现, 所以在 pad-added 里同步 state 后 link.
+fn link_rtpbin_output(
+    rtpbin: &gst::Element,
+    routes: &Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
+) {
+    let routes = routes.clone();
+    rtpbin.connect_pad_added(move |_bin, pad| {
+        let Some((session, pt)) = rtpbin_pad_route(pad.name().as_str()) else {
+            warn!(pad = %pad.name(), "rtpbin: unrecognized recv_rtp_src pad");
+            return;
+        };
+        let depay = routes
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(session, pt)).cloned());
+        let Some(depay) = depay else {
+            warn!(session, pt, pad = %pad.name(), "rtpbin: no depay for pad");
+            return;
+        };
+        let Some(sink) = depay.static_pad("sink") else {
+            warn!(depay = %depay.name(), "rtpbin: depay has no sink pad");
+            return;
+        };
+        if sink.is_linked() {
+            warn!(
+                session,
+                pt, "rtpbin: extra SSRC ignored (sink already linked)"
+            );
+            return;
+        }
+        if let Err(e) = pad.link(&sink) {
+            warn!(session, pt, error = %e, "rtpbin: link recv_rtp_src -> depay failed");
+            return;
+        }
+        if let Err(e) = depay.sync_state_with_parent() {
+            warn!(error = %e, "rtpbin: sync depay state failed");
+        }
+        info!(session, pt, pad = %pad.name(), "rtpbin: recv pad linked");
+    });
+}
+
+/// 解析 `recv_rtp_src_<session>_<ssrc>_<pt>`; BUNDLE 时同一 session 按 PT
+/// 路由到音频/视频 depay.
+fn rtpbin_pad_route(name: &str) -> Option<(u32, u32)> {
+    let mut parts = name.split('_');
+    if parts.next()? != "recv" || parts.next()? != "rtp" || parts.next()? != "src" {
+        return None;
+    }
+    let session = parts.next()?.parse().ok()?;
+    let _ssrc = parts.next()?.parse::<u32>().ok()?;
+    let pt = parts.next()?.parse().ok()?;
+    Some((session, pt))
+}
+
+fn request_rtpbin_pad(rtpbin: &gst::Element, name: &str) -> Result<gst::Pad, GstStreamError> {
+    rtpbin
+        .request_pad_simple(name)
+        .ok_or_else(|| GstStreamError::Link(format!("rtpbin request {name} pad failed")))
+}
+
+/// 非 mux: 独立 RTCP udpsrc → recv_rtcp_sink; mux: 请求一个空 appsrc
+/// (不发数据) 接 recv_rtcp_sink, 否则 rtpbin 不建立 sync_src 路径, SR 只
+/// 更新统计不做 NTP 对齐 (见 docs/av-sync.md 5.7).
+fn attach_rtcp_input(
+    pipeline: &gst::Pipeline,
+    rtpbin: &gst::Element,
+    session: u32,
+    socket: Option<&crate::SharedUdpSocket>,
+    mux: bool,
+) -> Result<Option<gst::Element>, GstStreamError> {
+    let sink = request_rtpbin_pad(rtpbin, &format!("recv_rtcp_sink_{session}"))?;
+    if mux {
+        let src = make("appsrc")?;
+        src.set_property("format", gst::Format::Time);
+        src.set_property("is-live", true);
+        src.set_property("caps", gst::Caps::builder("application/x-rtcp").build());
+        let pad = static_pad(&src, "src")?;
+        pipeline
+            .add(&src)
+            .map_err(|e| GstStreamError::Init(format!("add empty RTCP source: {e}")))?;
+        pad.link(&sink)
+            .map_err(|e| GstStreamError::Link(format!("empty RTCP source -> rtpbin: {e}")))?;
+        return Ok(Some(src));
+    }
+    let sock = socket.ok_or_else(|| {
+        GstStreamError::InvalidConfig("non-mux SIP receive needs an RTCP socket".into())
+    })?;
+    let src = make("udpsrc")?;
+    src.set_property("caps", gst::Caps::builder("application/x-rtcp").build());
+    src.set_property("socket", sock.as_gio());
+    src.set_property("close-socket", false);
+    let pad = static_pad(&src, "src")?;
+    pipeline
+        .add(&src)
+        .map_err(|e| GstStreamError::Init(format!("add RTCP source: {e}")))?;
+    pad.link(&sink)
+        .map_err(|e| GstStreamError::Link(format!("RTCP udpsrc -> rtpbin: {e}")))?;
+    Ok(Some(src))
+}
+
+fn add_video_branch(
+    pipeline: &gst::Pipeline,
+    head: &VideoHead,
+    tail: &[&gst::Element],
+) -> Result<(), GstStreamError> {
+    let mut elems: Vec<&gst::Element> = Vec::new();
+    if head.direct {
+        elems.push(&head.source);
+        elems.extend(head.extra_sources.iter());
+    }
+    elems.extend([&head.depay, &head.parse, &head.bs]);
+    elems.extend_from_slice(tail);
+    add_and_sync(pipeline, &elems)
+}
+
+fn link_video_chain(
+    head: &VideoHead,
+    tail: &[&gst::Element],
+    what: &str,
+) -> Result<(), GstStreamError> {
+    let mut elems: Vec<&gst::Element> = if head.direct {
+        vec![&head.source, &head.depay, &head.parse, &head.bs]
+    } else {
+        vec![&head.depay, &head.parse, &head.bs]
+    };
+    elems.extend_from_slice(tail);
+    link_chain(&elems, what)
 }
 
 /// 只存盘: 视频头 → queue → mpegtsmux.
@@ -486,9 +819,8 @@ fn link_video_record_only(
 ) -> Result<(), GstStreamError> {
     // mux 前挂 queue 解耦: mux 的消费节奏不能卡住网络收包线程
     let queue = make("queue")?;
-    let elems = [&head.udpsrc, &head.depay, &head.parse, &head.bs, &queue];
-    add_and_sync(pipeline, &elems)?;
-    link_chain(&elems, "video recv chain")?;
+    add_video_branch(pipeline, head, &[&queue])?;
+    link_video_chain(head, &[&queue], "video recv chain")?;
     link_mux(&queue, mux, "sink_%d")
 }
 
@@ -514,10 +846,9 @@ fn link_video_tap_chain(
     tap_max_width: Option<u32>,
 ) -> Result<(), GstStreamError> {
     let branch = build_video_tap_branch(decode_name, tap, tap_max_width)?;
-    let mut elems: Vec<&gst::Element> = vec![&head.udpsrc, &head.depay, &head.parse, &head.bs];
-    elems.extend(branch.iter());
-    add_and_sync(pipeline, &elems)?;
-    link_chain(&elems, "video tap chain")
+    let tail: Vec<&gst::Element> = branch.iter().collect();
+    add_video_branch(pipeline, head, &tail)?;
+    link_video_chain(head, &tail, "video tap chain")
 }
 
 fn link_video_sink_chain(
@@ -529,17 +860,9 @@ fn link_video_sink_chain(
     let convert = make("videoconvert")?;
     let sink = make("autovideosink")?;
     disable_sink_async(&sink);
-    let elems = [
-        &head.udpsrc,
-        &head.depay,
-        &head.parse,
-        &head.bs,
-        &decode,
-        &convert,
-        &sink,
-    ];
-    add_and_sync(pipeline, &elems)?;
-    link_chain(&elems, "video play chain")
+    let tail: Vec<&gst::Element> = vec![&decode, &convert, &sink];
+    add_video_branch(pipeline, head, &tail)?;
+    link_video_chain(head, &tail, "video play chain")
 }
 
 /// 存盘 + 播放/tap: tee 分叉, 两路都用 leaky queue 防互相反压.
@@ -560,21 +883,10 @@ fn link_video_tee(
     match tap {
         Some(tap) => {
             let branch = build_video_tap_branch(decode_name, tap, tap_max_width)?;
-            let mut elems: Vec<&gst::Element> = vec![
-                &head.udpsrc,
-                &head.depay,
-                &head.parse,
-                &head.bs,
-                &tee,
-                &rec_queue,
-                &play_queue,
-            ];
-            elems.extend(branch.iter());
-            add_and_sync(pipeline, &elems)?;
-            link_chain(
-                &[&head.udpsrc, &head.depay, &head.parse, &head.bs, &tee],
-                "video recv head",
-            )?;
+            let mut tail: Vec<&gst::Element> = vec![&tee, &rec_queue, &play_queue];
+            tail.extend(branch.iter());
+            add_video_branch(pipeline, head, &tail)?;
+            link_video_chain(head, &[&tee], "video recv head")?;
             let mut play_elems: Vec<&gst::Element> = vec![&play_queue];
             play_elems.extend(branch.iter());
             link_chain(&play_elems, "video tap branch")?;
@@ -584,23 +896,10 @@ fn link_video_tee(
             let convert = make("videoconvert")?;
             let sink = make("autovideosink")?;
             disable_sink_async(&sink);
-            let elems = [
-                &head.udpsrc,
-                &head.depay,
-                &head.parse,
-                &head.bs,
-                &tee,
-                &rec_queue,
-                &play_queue,
-                &decode,
-                &convert,
-                &sink,
-            ];
-            add_and_sync(pipeline, &elems)?;
-            link_chain(
-                &[&head.udpsrc, &head.depay, &head.parse, &head.bs, &tee],
-                "video recv head",
-            )?;
+            let tail: Vec<&gst::Element> =
+                vec![&tee, &rec_queue, &play_queue, &decode, &convert, &sink];
+            add_video_branch(pipeline, head, &tail)?;
+            link_video_chain(head, &[&tee], "video recv head")?;
             link_chain(
                 &[&play_queue, &decode, &convert, &sink],
                 "video play branch",
@@ -617,29 +916,30 @@ fn link_video_tee(
 /// (convert → resample → autoaudiosink) / tee 双全.
 /// `socket`: Some 时 udpsrc 复用该 socket (对称 RTP 共享), 忽略 port.
 /// 返回 udpsrc 的 src pad (stop 时注入 EOS 用)
-fn build_audio_track(
+fn link_audio_outputs(
     pipeline: &gst::Pipeline,
     mux: Option<&gst::Element>,
-    playback: bool,
-    socket: Option<&crate::SharedUdpSocket>,
-    port: u16,
-    codec: AudioCodec,
-    stats: Arc<crate::PktStats>,
-) -> Result<gst::Pad, GstStreamError> {
-    let names = audio_codec_names(codec)?;
-    let head = build_audio_head(socket, port, codec, &names, stats)?;
-    match (mux, playback) {
-        (Some(mux), false) => link_audio_record_only(pipeline, &head, mux)?,
-        (None, true) => link_audio_play_only(pipeline, &head)?,
-        (Some(mux), true) => link_audio_tee(pipeline, &head, mux)?,
+    cfg: &RtpRecvConfig,
+    head: &AudioHead,
+    _names: &AudioCodecNames,
+) -> Result<(), GstStreamError> {
+    match (mux, cfg.playback) {
+        (Some(mux), false) => link_audio_record_only(pipeline, head, mux)?,
+        (None, true) => link_audio_play_only(pipeline, head)?,
+        (Some(mux), true) => link_audio_tee(pipeline, head, mux)?,
         (None, false) => {
             return Err(GstStreamError::InvalidConfig(
                 "audio track with neither record nor playback".into(),
             ));
         }
     }
-    info!(port, codec = ?codec, record = mux.is_some(), playback, "audio receive track linked");
-    Ok(head.src_pad)
+    info!(
+        record = mux.is_some(),
+        playback = cfg.playback,
+        direct = head.direct,
+        "audio receive track linked"
+    );
+    Ok(())
 }
 
 struct AudioCodecNames {
@@ -664,10 +964,12 @@ fn audio_codec_names(codec: AudioCodec) -> Result<AudioCodecNames, GstStreamErro
 }
 
 struct AudioHead {
-    udpsrc: gst::Element,
+    source: gst::Element,
+    extra_sources: Vec<gst::Element>,
     depay: gst::Element,
     decode: gst::Element,
     src_pad: gst::Pad,
+    direct: bool,
 }
 
 fn build_audio_head(
@@ -701,11 +1003,93 @@ fn build_audio_head(
         gst::PadProbeReturn::Ok
     });
     Ok(AudioHead {
-        udpsrc,
+        source: udpsrc,
+        extra_sources: Vec::new(),
         depay,
         decode,
         src_pad,
+        direct: true,
     })
+}
+
+/// rtpbin 接收路径的音频头, 结构同视频: udpsrc → recv_rtp_sink_<session>.
+fn build_rtpbin_audio_head(
+    pipeline: &gst::Pipeline,
+    rtpbin: &gst::Element,
+    cfg: &RtpRecvConfig,
+    sip: &SipRecvConfig,
+    session: u32,
+    names: &AudioCodecNames,
+    stats: Arc<crate::PktStats>,
+) -> Result<AudioHead, GstStreamError> {
+    let (port, _) = cfg.audio.expect("audio validated");
+    let udpsrc = make("udpsrc")?;
+    udpsrc.set_property(
+        "caps",
+        gst::Caps::builder("application/x-rtp")
+            .field("media", "audio")
+            .build(),
+    );
+    apply_shared_socket(&udpsrc, cfg.audio_socket.as_ref(), port);
+    let src_pad = static_pad(&udpsrc, "src")?;
+    src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+        stats.audio_pkts.fetch_add(1, Ordering::Relaxed);
+        gst::PadProbeReturn::Ok
+    });
+    let sink = request_rtpbin_pad(rtpbin, &format!("recv_rtp_sink_{session}"))?;
+    pipeline
+        .add(&udpsrc)
+        .map_err(|e| GstStreamError::Init(format!("add audio rtp source: {e}")))?;
+    src_pad
+        .link(&sink)
+        .map_err(|e| GstStreamError::Link(format!("audio udpsrc -> rtpbin: {e}")))?;
+    let rtcp = attach_rtcp_input(
+        pipeline,
+        rtpbin,
+        session,
+        sip.audio_rtcp_socket.as_ref(),
+        sip.audio_rtcp_mux,
+    )?;
+
+    let depay = make(names.depay)?;
+    let decode = make(names.decode)?;
+    Ok(AudioHead {
+        source: udpsrc,
+        extra_sources: rtcp.into_iter().collect(),
+        depay,
+        decode,
+        src_pad,
+        direct: false,
+    })
+}
+
+fn add_audio_branch(
+    pipeline: &gst::Pipeline,
+    head: &AudioHead,
+    tail: &[&gst::Element],
+) -> Result<(), GstStreamError> {
+    let mut elems: Vec<&gst::Element> = Vec::new();
+    if head.direct {
+        elems.push(&head.source);
+        elems.extend(head.extra_sources.iter());
+    }
+    elems.extend([&head.depay, &head.decode]);
+    elems.extend_from_slice(tail);
+    add_and_sync(pipeline, &elems)
+}
+
+fn link_audio_chain(
+    head: &AudioHead,
+    tail: &[&gst::Element],
+    what: &str,
+) -> Result<(), GstStreamError> {
+    let mut elems: Vec<&gst::Element> = if head.direct {
+        vec![&head.source, &head.depay, &head.decode]
+    } else {
+        vec![&head.depay, &head.decode]
+    };
+    elems.extend_from_slice(tail);
+    link_chain(&elems, what)
 }
 
 /// 只存盘: audio 头 → convert/resample/opusenc → queue → mpegtsmux.
@@ -719,17 +1103,9 @@ fn link_audio_record_only(
     let enc = make("opusenc")?;
     // 同视频路: mux 前必须有 queue 解耦
     let queue = make("queue")?;
-    let elems = [
-        &head.udpsrc,
-        &head.depay,
-        &head.decode,
-        &convert,
-        &resample,
-        &enc,
-        &queue,
-    ];
-    add_and_sync(pipeline, &elems)?;
-    link_chain(&elems, "audio recv chain")?;
+    let tail: Vec<&gst::Element> = vec![&convert, &resample, &enc, &queue];
+    add_audio_branch(pipeline, head, &tail)?;
+    link_audio_chain(head, &tail, "audio recv chain")?;
     link_mux(&queue, mux, "sink_%d")
 }
 
@@ -738,16 +1114,9 @@ fn link_audio_play_only(pipeline: &gst::Pipeline, head: &AudioHead) -> Result<()
     let resample = make("audioresample")?;
     let sink = make("autoaudiosink")?;
     disable_sink_async(&sink);
-    let elems = [
-        &head.udpsrc,
-        &head.depay,
-        &head.decode,
-        &convert,
-        &resample,
-        &sink,
-    ];
-    add_and_sync(pipeline, &elems)?;
-    link_chain(&elems, "audio play chain")
+    let tail: Vec<&gst::Element> = vec![&convert, &resample, &sink];
+    add_audio_branch(pipeline, head, &tail)?;
+    link_audio_chain(head, &tail, "audio play chain")
 }
 
 /// 存盘 + 播放: tee 分叉, 两路都用 leaky queue 防互相反压.
@@ -767,10 +1136,7 @@ fn link_audio_tee(
     let rec_resample = make("audioresample")?;
     let enc = make("opusenc")?;
     let rec_queue = leaky_queue()?;
-    let elems = [
-        &head.udpsrc,
-        &head.depay,
-        &head.decode,
+    let tail: Vec<&gst::Element> = vec![
         &tee,
         &play_queue,
         &play_convert,
@@ -781,11 +1147,8 @@ fn link_audio_tee(
         &enc,
         &rec_queue,
     ];
-    add_and_sync(pipeline, &elems)?;
-    link_chain(
-        &[&head.udpsrc, &head.depay, &head.decode, &tee],
-        "audio recv head",
-    )?;
+    add_audio_branch(pipeline, head, &tail)?;
+    link_audio_chain(head, &[&tee], "audio recv head")?;
     link_chain(
         &[&play_queue, &play_convert, &play_resample, &sink],
         "audio play branch",
@@ -845,6 +1208,7 @@ mod tests {
         let receiver = start_rtp_receiver(RtpRecvConfig {
             path: None,
             playback: true, // 音频仍走 autoaudiosink; 视频被 tap 接管
+            sip: None,
             video_tap: Some(tap),
             tap_max_width: Some(160),
             video: Some((42130, VideoCodec::H264)),
@@ -889,6 +1253,7 @@ mod tests {
         let receiver = start_rtp_receiver(RtpRecvConfig {
             path: Some(path.clone()),
             playback: false,
+            sip: None,
             video_tap: None,
             tap_max_width: None,
             video: Some((42110, VideoCodec::H264)),
@@ -918,8 +1283,137 @@ mod tests {
         assert!(bytes > 1000, "ts empty ({bytes} bytes)");
     }
 
-    /// 播放 + 存盘同时开 (tee 分叉): 播放链 (autoaudiosink) 不能拖垮
-    /// 存盘链, TS 照常落盘
+    /// SIP 路径: rtpbin 收 RTP + 非 mux RTCP, 视频仍能经 tap 出帧.
+    /// 同时覆盖 request-pt-map / 动态 recv_rtp_src 链接 / component 2 RTCP
+    /// 空源建立. 音频进 TS 录像 (不碰本机声卡).
+    #[test]
+    fn sip_rtpbin_receives_video_and_rtcp_non_mux() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("rtpbin").is_none() {
+            return;
+        }
+
+        let dir = test_dir("sip_rtpbin");
+        let path = dir.join("out.ts");
+        let video_sock = crate::bind_udp_socket("127.0.0.1".parse().unwrap(), 42210).unwrap();
+        let audio_sock = crate::bind_udp_socket("127.0.0.1".parse().unwrap(), 42212).unwrap();
+        let video_rtcp = crate::bind_udp_socket("127.0.0.1".parse().unwrap(), 42211).unwrap();
+        let audio_rtcp = crate::bind_udp_socket("127.0.0.1".parse().unwrap(), 42213).unwrap();
+
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tap: crate::VideoFrameSink = {
+            let frames = frames.clone();
+            Arc::new(parking_lot::Mutex::new(move |_f: crate::RawVideoFrame| {
+                frames.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+
+        let receiver = start_rtp_receiver(RtpRecvConfig {
+            path: Some(path.clone()),
+            playback: false,
+            video_tap: Some(tap),
+            tap_max_width: None,
+            video: Some((42210, VideoCodec::H264)),
+            audio: Some((42212, AudioCodec::G711U)),
+            sip: Some(SipRecvConfig {
+                audio_pt: 0,
+                video_pt: 96,
+                audio_rtcp_socket: Some(audio_rtcp),
+                video_rtcp_socket: Some(video_rtcp),
+                audio_rtcp_mux: false,
+                video_rtcp_mux: false,
+                ntp_sync: true,
+                latency_ms: 50,
+                bundle: false,
+            }),
+            video_socket: Some(video_sock),
+            audio_socket: Some(audio_sock),
+        })
+        .expect("receiver starts");
+
+        let sender = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 \
+             ! x264enc tune=zerolatency ! rtph264pay pt=96 ! udpsink host=127.0.0.1 port=42210 \
+             audiotestsrc is-live=true ! mulawenc ! rtppcmupay pt=0 ! udpsink host=127.0.0.1 port=42212",
+        )
+        .expect("sender pipeline parses")
+        .downcast::<gst::Pipeline>()
+        .expect("sender is a pipeline");
+        sender.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+
+        let counts = receiver.packet_counts();
+        receiver.stop();
+        sender.set_state(gst::State::Null).ok();
+
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            frames.load(Ordering::Relaxed) > 10,
+            "rtpbin tap got no frames"
+        );
+        assert!(counts.0 > 10 && counts.1 > 10, "packet counts {counts:?}");
+        assert!(bytes > 1000, "ts empty ({bytes} bytes)");
+    }
+
+    /// SIP 路径: mux 收流 (RTP+RTCP 同一 udpsrc), 只请求空 RTCP 源.
+    #[test]
+    fn sip_rtpbin_receives_muxed_rtp() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("rtpbin").is_none() {
+            return;
+        }
+
+        let video_sock = crate::bind_udp_socket("127.0.0.1".parse().unwrap(), 42220).unwrap();
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tap: crate::VideoFrameSink = {
+            let frames = frames.clone();
+            Arc::new(parking_lot::Mutex::new(move |_f: crate::RawVideoFrame| {
+                frames.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+        let receiver = start_rtp_receiver(RtpRecvConfig {
+            path: None,
+            playback: false,
+            video_tap: Some(tap),
+            tap_max_width: None,
+            video: Some((42220, VideoCodec::H264)),
+            audio: None,
+            sip: Some(SipRecvConfig {
+                audio_pt: 111,
+                video_pt: 96,
+                audio_rtcp_socket: None,
+                video_rtcp_socket: None,
+                audio_rtcp_mux: true,
+                video_rtcp_mux: true,
+                ntp_sync: true,
+                latency_ms: 50,
+                bundle: false,
+            }),
+            video_socket: Some(video_sock),
+            audio_socket: None,
+        })
+        .expect("receiver starts");
+
+        let sender = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 \
+             ! x264enc tune=zerolatency ! rtph264pay pt=96 ! udpsink host=127.0.0.1 port=42220",
+        )
+        .expect("sender pipeline parses")
+        .downcast::<gst::Pipeline>()
+        .expect("sender is a pipeline");
+        sender.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        receiver.stop();
+        sender.set_state(gst::State::Null).ok();
+        assert!(
+            frames.load(Ordering::Relaxed) > 10,
+            "rtpbin mux receive got no frames"
+        );
+    }
+
     // CI 虚拟机无 PipeWire/ALSA 设备, autoaudiosink 会 SIGSEGV, 跳过
     #[test]
     #[ignore = "requires audio playback device (PipeWire/ALSA)"]
@@ -933,6 +1427,7 @@ mod tests {
         let receiver = start_rtp_receiver(RtpRecvConfig {
             path: Some(path.clone()),
             playback: true,
+            sip: None,
             video_tap: None,
             tap_max_width: None,
             video: None,
@@ -975,6 +1470,7 @@ mod tests {
         let receiver = start_rtp_receiver(RtpRecvConfig {
             path: Some(path.clone()),
             playback: true,
+            sip: None,
             video_tap: None,
             tap_max_width: None,
             video: Some((42120, VideoCodec::H264)),
@@ -1024,6 +1520,7 @@ mod tests {
         let receiver = start_rtp_receiver(RtpRecvConfig {
             path: Some(path.clone()),
             playback: true,
+            sip: None,
             video_tap: None,
             tap_max_width: None,
             video: Some((42124, VideoCodec::H264)),

@@ -74,6 +74,10 @@ pub struct MediaHandles {
     audio_src: TrackSource,
     video_src: TrackSource,
     max_width: u32,
+    /// 每条 m-line 的 RTCP 传输方式 (offer/answer 协商结果). mux 时
+    /// RTCP 与 RTP 同 socket; 非 mux 用 RecvSockets 里的独立 RTCP socket.
+    audio_rtcp_mux: bool,
+    video_rtcp_mux: bool,
     /// 视频帧 tap: VideoFrameSink 是 Arc, 接收器重启时 clone 复用
     tap: VideoFrameSink,
 }
@@ -103,6 +107,8 @@ impl MediaHandles {
         tap: VideoFrameSink,
         plan: MediaPlan,
         sockets: RecvSockets,
+        audio_rtcp_mux: bool,
+        video_rtcp_mux: bool,
     ) -> Self {
         info!("start build gst pipeline");
         let receiver = start_receiver(
@@ -112,6 +118,8 @@ impl MediaHandles {
             plan.recv.1,
             &sockets,
             cfg.max_width,
+            audio_rtcp_mux,
+            video_rtcp_mux,
         );
         let sender = start_sender(
             &cfg.audio_src,
@@ -129,6 +137,8 @@ impl MediaHandles {
             audio_src: cfg.audio_src.clone(),
             video_src: cfg.video_src.clone(),
             max_width: cfg.max_width,
+            audio_rtcp_mux,
+            video_rtcp_mux,
             tap,
         }
     }
@@ -149,6 +159,8 @@ impl MediaHandles {
                 new_plan.recv.1,
                 &self.sockets,
                 self.max_width,
+                self.audio_rtcp_mux,
+                self.video_rtcp_mux,
             );
         }
         let send_changed = new_plan.send_audio != self.plan.send_audio
@@ -259,6 +271,7 @@ pub fn reinvite_answer(
 /// ```
 ///
 /// ```
+#[allow(clippy::too_many_arguments)]
 fn start_receiver(
     tap: VideoFrameSink,
     ports: RtpPorts,
@@ -266,12 +279,28 @@ fn start_receiver(
     video: Option<VideoCodec>,
     sockets: &RecvSockets,
     max_width: u32,
+    audio_rtcp_mux: bool,
+    video_rtcp_mux: bool,
 ) -> Option<RtpReceiver> {
     if audio.is_none() && video.is_none() {
         warn!("audio or video is null, skip build recv gst pipeline");
         // RtpRecvConfig 要求至少一路媒体, 无媒体可收就不起管线
         return None;
     }
+    // SIP 通话走 rtpbin: jitterbuffer + RTCP SR 把两路 PTS 对齐. 音频
+    // payload type 用 G.711 静态值, 视频用本端 offer 固定的 96; ICE 路径
+    // 另有 IceCodecs, 不走这里.
+    let sip = Some(ipcam_gst::SipRecvConfig {
+        audio_pt: audio.and_then(|c| c.static_pt()).unwrap_or(0),
+        video_pt: 96,
+        audio_rtcp_socket: audio.map(|_| sockets.audio_rtcp.clone()),
+        video_rtcp_socket: video.map(|_| sockets.video_rtcp.clone()),
+        audio_rtcp_mux,
+        video_rtcp_mux,
+        ntp_sync: true,
+        latency_ms: 200,
+        bundle: false,
+    });
     match start_rtp_receiver(RtpRecvConfig {
         path: None,
         playback: true,
@@ -281,6 +310,7 @@ fn start_receiver(
         tap_max_width: (max_width > 0).then_some(max_width),
         video: video.map(|c| (ports.video, c)),
         audio: audio.map(|c| (ports.audio, c)),
+        sip,
         video_socket: video.map(|_| sockets.video.clone()),
         audio_socket: audio.map(|_| sockets.audio.clone()),
     }) {
@@ -380,12 +410,22 @@ pub fn start_incoming(
     cfg: &CallConfig,
     tap: &VideoFrameSink,
 ) -> Option<CallMedia> {
+    let audio_rtcp_mux = offer
+        .audio
+        .as_ref()
+        .is_some_and(|media| media.transport.rtcp_mux);
+    let video_rtcp_mux = offer
+        .video
+        .as_ref()
+        .is_some_and(|media| media.transport.rtcp_mux);
     Some(CallMedia::Rtp(MediaHandles::new(
         recv_ports,
         cfg,
         tap.clone(),
         plan_from_offer(offer, cfg.max_width),
         sockets,
+        audio_rtcp_mux,
+        video_rtcp_mux,
     )))
 }
 
@@ -446,5 +486,13 @@ pub fn start_outgoing(
             send_video,
         },
         sockets,
+        peers
+            .audio
+            .as_ref()
+            .is_some_and(|media| media.transport.rtcp_mux),
+        peers
+            .video
+            .as_ref()
+            .is_some_and(|media| media.transport.rtcp_mux),
     )))
 }

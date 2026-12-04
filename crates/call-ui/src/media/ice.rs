@@ -22,14 +22,18 @@ pub struct IceCallMedia {
 
 impl IceCallMedia {
     /// agent 必须已连通并喂入对端 ICE; 本函数只负责起收发管线.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         video_agent: Option<IceAgent>,
         audio_agent: IceAgent,
         codecs: IceCodecs,
         cfg: &CallConfig,
         tap: &VideoFrameSink,
+        audio_rtcp_mux: bool,
+        video_rtcp_mux: bool,
+        bundle: bool,
     ) -> Result<Self, ipcam_gst::GstStreamError> {
-        let video_src = if video_agent.is_some() {
+        let video_src = if bundle || video_agent.is_some() {
             let src = cfg.video_src.as_video_source();
             if src.is_none() {
                 warn!("video source is a mic, video send disabled");
@@ -42,15 +46,24 @@ impl IceCallMedia {
         if audio_src.is_none() {
             warn!("ICE media: audio source is a camera, audio send disabled");
         }
-        let video_tap = video_agent.is_some().then(|| tap.clone());
+        // BUNDLE: 视频收发复用 audio agent 的 5-tuple.
+        let video_agent_ref = if bundle {
+            Some(&audio_agent)
+        } else {
+            video_agent.as_ref()
+        };
+        let video_tap = (bundle || video_agent.is_some()).then(|| tap.clone());
         let handle = match start_ice_media(&IceMediaConfig {
-            video_agent: video_agent.as_ref(),
+            video_agent: video_agent_ref,
             audio_agent: Some(&audio_agent),
             video_src,
             audio_src,
             audio_recv: ice_audio_recv(),
             codecs,
             max_width: cfg.max_width,
+            audio_rtcp_mux,
+            video_rtcp_mux,
+            bundle,
             taps: RawTaps {
                 video: video_tap,
                 audio: None,
@@ -73,13 +86,17 @@ impl IceCallMedia {
         })
     }
 
-    /// 诊断快照: 音频/视频各自的 ICE 状态与选中路径.
+    /// 诊断快照: 音频/视频各自的 ICE 状态与 RTP/RTCP component 选中路径.
+    /// 双 component 时 RTP 通了不代表 RTCP 通, 日志要分开看.
+    #[allow(clippy::type_complexity)]
     pub async fn debug_state(
         &self,
     ) -> (
         Option<ipcam_ice::IceState>,
         Option<ipcam_ice::SelectedPair>,
+        Option<ipcam_ice::SelectedPair>,
         Option<ipcam_ice::IceState>,
+        Option<ipcam_ice::SelectedPair>,
         Option<ipcam_ice::SelectedPair>,
     ) {
         let audio = self.audio_agent.as_ref();
@@ -89,12 +106,27 @@ impl IceCallMedia {
             Some(agent) => agent.selected_pair(1).await,
             None => None,
         };
+        let audio_rtcp_pair = match audio {
+            Some(agent) if agent.components() > 1 => agent.selected_pair(2).await,
+            _ => None,
+        };
         let video_state = video.map(|agent| *agent.state_rx().borrow());
         let video_pair = match video {
             Some(agent) => agent.selected_pair(1).await,
             None => None,
         };
-        (audio_state, audio_pair, video_state, video_pair)
+        let video_rtcp_pair = match video {
+            Some(agent) if agent.components() > 1 => agent.selected_pair(2).await,
+            _ => None,
+        };
+        (
+            audio_state,
+            audio_pair,
+            audio_rtcp_pair,
+            video_state,
+            video_pair,
+            video_rtcp_pair,
+        )
     }
 
     /// 等已启用的媒体路 Connected. 管线必须先启动 (nicesink/nicesrc 会

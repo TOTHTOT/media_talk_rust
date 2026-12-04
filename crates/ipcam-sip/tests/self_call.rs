@@ -125,6 +125,7 @@ async fn self_call_send_recv_file() -> Result<()> {
     let receiver = start_rtp_receiver(RtpRecvConfig {
         path: Some(record_path.clone()),
         playback: false,
+        sip: None,
         video_tap: Some(tap),
         tap_max_width: None,
         video: Some((CALLEE_VIDEO_PORT, VideoCodec::H264)),

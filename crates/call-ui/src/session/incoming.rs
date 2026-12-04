@@ -148,8 +148,11 @@ async fn try_ice_answer(
     let offer_text = String::from_utf8_lossy(offer_body);
     let remote = parse_incoming_ice(&offer_text)?;
     let codecs = select_incoming_ice_codecs(offer)?;
-    let want_video = remote.video.is_some() && codecs.video_pt.is_some();
-    let local = prepare_incoming_ice(ctx, want_video).await?;
+    // BUNDLE offer 可能只在第一条 m-line 放 ICE 候选 (其余靠 group 复用),
+    // 这种情况下 remote.video 为空但视频仍要走同一个 agent.
+    let bundle = ice::offer_requests_bundle(&offer_text);
+    let want_video = codecs.video_pt.is_some() && (remote.video.is_some() || bundle);
+    let local = prepare_incoming_ice(ctx, offer, offer_text.as_ref(), want_video).await?;
     build_incoming_ice_answer(local, ctx, offer, &offer_text, codecs)
 }
 
@@ -180,8 +183,32 @@ fn select_incoming_ice_codecs(offer: &OfferMedias) -> Option<media::IceCodecs> {
     }
 }
 
-async fn prepare_incoming_ice(ctx: &CallBase, want_video: bool) -> Option<LocalIce> {
-    match ice::prepare(ctx.local, ctx.call.ice.stun.clone(), false, want_video).await {
+async fn prepare_incoming_ice(
+    ctx: &CallBase,
+    offer: &OfferMedias,
+    offer_text: &str,
+    want_video: bool,
+) -> Option<LocalIce> {
+    let audio_mux = offer
+        .audio
+        .as_ref()
+        .is_some_and(|media| media.transport.rtcp_mux);
+    let video_mux = offer
+        .video
+        .as_ref()
+        .is_some_and(|media| media.transport.rtcp_mux);
+    let bundle = ice::offer_requests_bundle(offer_text);
+    match ice::prepare(
+        ctx.local,
+        ctx.call.ice.stun.clone(),
+        false,
+        want_video,
+        audio_mux,
+        video_mux,
+        bundle,
+    )
+    .await
+    {
         Ok(local) => Some(local),
         Err(e) => {
             warn!(error = %e, "ICE setup failed, using plain RTP");
@@ -199,7 +226,13 @@ fn build_incoming_ice_answer(
 ) -> Option<(LocalIce, String, media::IceCodecs)> {
     match local.answer_sdp(offer, ctx.local) {
         Ok(Some(answer)) => {
-            let answer = ice::mirror_offer_transport_attrs(&answer, offer_text);
+            let answer = ice::mirror_offer_transport_attrs(
+                &answer,
+                offer_text,
+                local.audio_rtcp_endpoint(),
+                local.video_rtcp_endpoint(),
+                local.bundle,
+            );
             Some((local, answer, codecs))
         }
         Ok(None) => {
@@ -330,6 +363,14 @@ fn plan_plain_rtp(
         ports.video,
         media::audio_pred,
         media::video_pred,
+    );
+    // 非 mux 的 offer 必须在 answer 写回本端 RTCP 端口; mux 的 offer
+    // 只回 a=rtcp-mux. 门口机 1002 就是 non-mux + 显式 a=rtcp 的形态.
+    let answer = ice::answer_transport_attrs(
+        &answer,
+        offer,
+        sockets.audio_rtcp_port(),
+        sockets.video_rtcp_port(),
     );
     if audio.is_none() && video.is_none() {
         warn!("no supported media in offer, call kept up without media");

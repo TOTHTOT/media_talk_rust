@@ -11,9 +11,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use ipcam_core::{AudioCodec, VideoCodec};
 use ipcam_gst::VideoFrameSink;
-use ipcam_ice::IceAgent;
 use ipcam_ice::blob::IceBlob;
 use ipcam_ice::sdp::{self, RemoteMedia};
+use ipcam_ice::{IceAgent, IceConfig};
 use ipcam_sip::negotiate;
 use ipcam_sip::sdp::{OfferMedias, PT_H264, PT_OPUS, PeerMedias};
 use tracing::info;
@@ -36,6 +36,14 @@ pub struct LocalIce {
     pub audio_blob: IceBlob,
     pub video_port: u16,
     pub audio_port: u16,
+    /// 非 mux 时是 component 2 的实际端口; mux 时为 0.
+    pub audio_rtcp_port: u16,
+    pub video_rtcp_port: u16,
+    /// 每条 m-line 是否走 rtcp-mux.
+    pub audio_rtcp_mux: bool,
+    pub video_rtcp_mux: bool,
+    /// true = 音视频同一 ICE agent/5-tuple (真 BUNDLE).
+    pub bundle: bool,
     codecs: IceCodecs,
 }
 
@@ -49,10 +57,24 @@ impl LocalIce {
         }
     }
 
+    /// answer 的 `a=rtcp` 端口; mux 时返回 None.
+    pub fn audio_rtcp_endpoint(&self) -> Option<u16> {
+        (!self.audio_rtcp_mux).then_some(self.audio_rtcp_port)
+    }
+
+    pub fn video_rtcp_endpoint(&self) -> Option<u16> {
+        (!self.video_rtcp_mux).then_some(self.video_rtcp_port)
+    }
+
     /// 把 ICE 属性注入普通 offer SDP.
     pub fn offer_sdp(&self, plain: &str) -> Result<String> {
         let video = self.codecs.video_pt.and(self.video_blob.as_ref());
-        Ok(sdp::append_ice(plain, video, Some(&self.audio_blob))?)
+        let sdp = sdp::append_ice(plain, video, Some(&self.audio_blob))?;
+        Ok(inject_rtcp_ports(
+            &sdp,
+            self.audio_rtcp_endpoint(),
+            self.video_rtcp_endpoint(),
+        ))
     }
 
     /// 按对端 offer 构造带 ICE 的 answer. 音频必须协商成 Opus; 视频可选,
@@ -99,6 +121,10 @@ impl LocalIce {
             .as_ref()
             .context("remote SDP has no audio ICE")?;
         self.audio_agent().add_remote(audio).await?;
+        if self.bundle {
+            // 真 BUNDLE: 音视频共用同一个 agent, 对端候选只喂一次.
+            return Ok(());
+        }
         if self.codecs.video_pt.is_some()
             && let (Some(video), Some(agent)) = (remote.video.as_ref(), self.video_agent.as_ref())
         {
@@ -137,7 +163,13 @@ impl LocalIce {
             .audio_agent
             .take()
             .context("audio ICE agent already taken")?;
-        let video = if self.codecs.video_pt.is_some() {
+        let video = if self.bundle {
+            // BUNDLE: 视频复用 audio agent, 不单独持有视频 agent.
+            if let Some(video) = self.video_agent.take() {
+                video.close();
+            }
+            None
+        } else if self.codecs.video_pt.is_some() {
             self.video_agent.take()
         } else {
             if let Some(video) = self.video_agent.take() {
@@ -145,7 +177,16 @@ impl LocalIce {
             }
             None
         };
-        Ok(IceCallMedia::start(video, audio, self.codecs, cfg, tap)?)
+        Ok(IceCallMedia::start(
+            video,
+            audio,
+            self.codecs,
+            cfg,
+            tap,
+            self.audio_rtcp_mux,
+            self.video_rtcp_mux,
+            self.bundle,
+        )?)
     }
 
     #[cfg(test)]
@@ -173,15 +214,77 @@ impl Drop for LocalIce {
 ///
 /// 音频 agent 必选; 视频 agent 可选 (Linphone Desktop 默认 audio-only).
 /// 建失败或 gather 失败时, 已建 agent 随早期返回自动 Drop 关闭.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     local_ip: Ipv4Addr,
     stun: Option<String>,
     controlling: bool,
     want_video: bool,
+    audio_rtcp_mux: bool,
+    video_rtcp_mux: bool,
+    bundle: bool,
 ) -> Result<LocalIce> {
-    let audio_agent = IceAgent::new_rtp(stun.clone(), controlling)?;
+    let endpoint = |blob: &IceBlob, component: u32, what: &str| -> Result<u16> {
+        sdp::media_endpoint_for_component(blob, IpAddr::V4(local_ip), component)
+            .map(|addr| addr.port())
+            .with_context(|| {
+                format!(
+                    "ICE has no {what} UDP host candidate (component {component}) on {local_ip}"
+                )
+            })
+    };
+    if bundle {
+        // 真 BUNDLE: 一个 agent 收发音视频, 只 gather 一份候选. RTCP 必须
+        // mux (offer 已校验); 若调用方传了非 mux, 用 component 2 兜底.
+        let mux = audio_rtcp_mux && video_rtcp_mux;
+        let agent = IceAgent::new(IceConfig {
+            stun,
+            controlling,
+            components: u32::from(!mux) + 1,
+        })?;
+        let blob = agent.local_blob_within(GATHER_TIMEOUT).await?;
+        let port = endpoint(&blob, 1, "bundle")?;
+        let rtcp_port = if mux {
+            0
+        } else {
+            endpoint(&blob, 2, "bundle RTCP")?
+        };
+        info!(
+            port,
+            rtcp_port, mux, "SIP ICE BUNDLE local candidates gathered"
+        );
+        return Ok(LocalIce {
+            video_agent: None,
+            audio_agent: Some(agent),
+            video_blob: want_video.then(|| blob.clone()),
+            audio_blob: blob,
+            video_port: port,
+            audio_port: port,
+            audio_rtcp_port: rtcp_port,
+            video_rtcp_port: rtcp_port,
+            audio_rtcp_mux: mux,
+            video_rtcp_mux: mux,
+            bundle: true,
+            codecs: IceCodecs {
+                audio_pt: PT_OPUS,
+                video_pt: want_video.then_some(PT_H264),
+            },
+        });
+    }
+
+    let audio_components = u32::from(!audio_rtcp_mux) + 1;
+    let video_components = u32::from(!video_rtcp_mux) + 1;
+    let audio_agent = IceAgent::new(IceConfig {
+        stun: stun.clone(),
+        controlling,
+        components: audio_components,
+    })?;
     let video_agent = if want_video {
-        Some(IceAgent::new_rtp(stun, controlling)?)
+        Some(IceAgent::new(IceConfig {
+            stun,
+            controlling,
+            components: video_components,
+        })?)
     } else {
         None
     };
@@ -194,17 +297,29 @@ pub async fn prepare(
     } else {
         (audio_agent.local_blob_within(GATHER_TIMEOUT).await?, None)
     };
-    let endpoint = |blob: &IceBlob, what: &str| -> Result<u16> {
-        sdp::media_endpoint(blob, IpAddr::V4(local_ip))
-            .map(|addr| addr.port())
-            .with_context(|| format!("ICE has no {what} UDP host candidate on {local_ip}"))
+    let audio_port = endpoint(&audio_blob, 1, "audio")?;
+    let audio_rtcp_port = if audio_rtcp_mux {
+        0
+    } else {
+        endpoint(&audio_blob, 2, "audio RTCP")?
     };
-    let audio_port = endpoint(&audio_blob, "audio")?;
     let video_port = match video_blob.as_ref() {
-        Some(blob) => endpoint(blob, "video")?,
+        Some(blob) => endpoint(blob, 1, "video")?,
         None => 0,
     };
-    info!(video_port, audio_port, "SIP ICE local candidates gathered");
+    let video_rtcp_port = match video_blob.as_ref() {
+        Some(blob) if !video_rtcp_mux => endpoint(blob, 2, "video RTCP")?,
+        _ => 0,
+    };
+    info!(
+        video_port,
+        audio_port,
+        audio_rtcp_port,
+        video_rtcp_port,
+        audio_rtcp_mux,
+        video_rtcp_mux,
+        "SIP ICE local candidates gathered"
+    );
     Ok(LocalIce {
         video_agent,
         audio_agent: Some(audio_agent),
@@ -212,6 +327,11 @@ pub async fn prepare(
         audio_blob,
         video_port,
         audio_port,
+        audio_rtcp_port,
+        video_rtcp_port,
+        audio_rtcp_mux,
+        video_rtcp_mux,
+        bundle: false,
         codecs: IceCodecs {
             audio_pt: PT_OPUS,
             video_pt: want_video.then_some(PT_H264),
@@ -277,9 +397,59 @@ fn ice_video_pred(name: &str) -> Option<VideoCodec> {
 /// answer 不回, Linphone 会为 RTCP 建 component 2, 连通检查可能永远
 /// 等不到该 component, 表现为 ICE 不 Connected 或没有媒体. 单 m-line
 /// 也回 `a=mid`, 避免部分实现对 BUNDLE offer 的 answer 校验过严.
-pub fn mirror_offer_transport_attrs(answer: &str, offer_text: &str) -> String {
+pub fn mirror_offer_transport_attrs(
+    answer: &str,
+    offer_text: &str,
+    audio_rtcp: Option<u16>,
+    video_rtcp: Option<u16>,
+    bundle: bool,
+) -> String {
     let transport = parse_offer_transport(offer_text);
-    inject_answer_transport_attrs(answer, &transport)
+    inject_answer_transport_attrs(answer, &transport, audio_rtcp, video_rtcp, bundle)
+}
+
+/// 按已解析的 offer transport 给普通 RTP answer 补 `a=rtcp-mux` /
+/// `a=rtcp:<port>`; 与 ICE 路径共用同一套注入规则.
+pub fn answer_transport_attrs(
+    answer: &str,
+    offer: &OfferMedias,
+    audio_rtcp: Option<u16>,
+    video_rtcp: Option<u16>,
+) -> String {
+    let media = |media: Option<&ipcam_sip::sdp::OfferMedia>| MediaTransport {
+        mid: media.and_then(|media| media.transport.mid.clone()),
+        rtcp_mux: media.is_some_and(|media| media.transport.rtcp_mux),
+    };
+    let transport = OfferTransport {
+        audio: media(offer.audio.as_ref()),
+        video: media(offer.video.as_ref()),
+        bundle_mids: None,
+    };
+    inject_answer_transport_attrs(answer, &transport, audio_rtcp, video_rtcp, false)
+}
+
+/// 往 offer 的 m=audio/video 后插入本地 `a=rtcp:<port>`.
+/// mux 时传 None, 不写. 普通 RTP 与 ICE 共用.
+pub(super) fn inject_rtcp_ports(sdp: &str, audio: Option<u16>, video: Option<u16>) -> String {
+    if audio.is_none() && video.is_none() {
+        return sdp.to_string();
+    }
+    let mut out = String::with_capacity(sdp.len() + 64);
+    for raw in sdp.lines() {
+        let line = raw.trim_end_matches('\r');
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line.starts_with("m=audio")
+            && let Some(port) = audio
+        {
+            out.push_str(&format!("a=rtcp:{port}\r\n"));
+        } else if line.starts_with("m=video")
+            && let Some(port) = video
+        {
+            out.push_str(&format!("a=rtcp:{port}\r\n"));
+        }
+    }
+    out
 }
 
 /// 一条 m-line 的传输属性.
@@ -294,11 +464,14 @@ struct MediaTransport {
 struct OfferTransport {
     audio: MediaTransport,
     video: MediaTransport,
+    /// `a=group:BUNDLE` 的 mid 列表; 没写 group 时为 None.
+    bundle_mids: Option<Vec<String>>,
 }
 
 fn parse_offer_transport(offer_text: &str) -> OfferTransport {
     let mut sections: Vec<(String, MediaTransport)> = Vec::new();
     let mut current: Option<(String, MediaTransport)> = None;
+    let mut bundle_mids: Option<Vec<String>> = None;
     for raw in offer_text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("m=") {
@@ -311,6 +484,14 @@ fn parse_offer_transport(offer_text: &str) -> OfferTransport {
                 .unwrap_or_default()
                 .to_string();
             current = Some((media, MediaTransport::default()));
+        } else if let Some(mids) = line.strip_prefix("a=group:BUNDLE")
+            && current.is_none()
+        {
+            bundle_mids = Some(
+                mids.split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            );
         } else if let Some(mid) = line.strip_prefix("a=mid:")
             && let Some((_, current)) = current.as_mut()
         {
@@ -335,41 +516,92 @@ fn parse_offer_transport(offer_text: &str) -> OfferTransport {
     OfferTransport {
         audio: find("audio"),
         video: find("video"),
+        bundle_mids,
     }
 }
 
-fn inject_answer_transport_attrs(answer: &str, transport: &OfferTransport) -> String {
+/// offer 是否要求真 BUNDLE: 有 `a=group:BUNDLE`, 音视频两条 m-line 都在
+/// 组里, 且都声明 rtcp-mux. 本端 BUNDLE 路径要求 RTCP 与 RTP 同一
+/// transport; 非 mux 的 BUNDLE offer 回退为分开的 5-tuple.
+pub fn offer_requests_bundle(offer_text: &str) -> bool {
+    let transport = parse_offer_transport(offer_text);
+    let Some(mids) = transport.bundle_mids.as_ref() else {
+        return false;
+    };
+    let (Some(audio), Some(video)) = (transport.audio.mid.as_ref(), transport.video.mid.as_ref())
+    else {
+        return false;
+    };
+    transport.audio.rtcp_mux
+        && transport.video.rtcp_mux
+        && mids.iter().any(|mid| mid == audio)
+        && mids.iter().any(|mid| mid == video)
+}
+
+fn inject_answer_transport_attrs(
+    answer: &str,
+    transport: &OfferTransport,
+    audio_rtcp: Option<u16>,
+    video_rtcp: Option<u16>,
+    bundle: bool,
+) -> String {
     if transport.audio.mid.is_none()
         && transport.video.mid.is_none()
         && !transport.audio.rtcp_mux
         && !transport.video.rtcp_mux
+        && audio_rtcp.is_none()
+        && video_rtcp.is_none()
+        && !bundle
     {
         return answer.to_string();
     }
 
-    // 本端 audio/video 各用一个独立 ICE agent + 独立 5-tuple, 无法把
-    // video 塞进 audio 的 BUNDLE transport; 因此 answer 明确不写
-    // `a=group:BUNDLE`, 让 Linphone 对两条 m-line 各走各的 ICE.
+    // 非 BUNDLE: 本端 audio/video 各用一个独立 ICE agent + 独立 5-tuple,
+    // 无法把 video 塞进 audio 的 BUNDLE transport; answer 明确不写
+    // `a=group:BUNDLE`, 让对端对两条 m-line 各走各的 ICE.
+    // BUNDLE: 单 agent/session, answer 写回 group + mid, 端口相同.
+    let bundle_mids: Vec<&str> = if bundle {
+        [
+            transport.audio.mid.as_deref(),
+            transport.video.mid.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        Vec::new()
+    };
     let mut out = String::with_capacity(answer.len() + 64);
+    let mut wrote_group = false;
     for raw in answer.lines() {
         let line = raw.trim_end_matches('\r');
+        if !wrote_group && !bundle_mids.is_empty() && line.starts_with("m=") {
+            out.push_str(&format!("a=group:BUNDLE {}\r\n", bundle_mids.join(" ")));
+            wrote_group = true;
+        }
         out.push_str(line);
         out.push_str("\r\n");
         if line.starts_with("m=audio") {
-            push_media_transport_attrs(&mut out, &transport.audio);
+            push_media_transport_attrs(&mut out, &transport.audio, audio_rtcp);
         } else if line.starts_with("m=video") {
-            push_media_transport_attrs(&mut out, &transport.video);
+            push_media_transport_attrs(&mut out, &transport.video, video_rtcp);
         }
     }
     out
 }
 
-fn push_media_transport_attrs(out: &mut String, transport: &MediaTransport) {
+fn push_media_transport_attrs(
+    out: &mut String,
+    transport: &MediaTransport,
+    rtcp_port: Option<u16>,
+) {
     if let Some(mid) = transport.mid.as_deref() {
         out.push_str(&format!("a=mid:{mid}\r\n"));
     }
     if transport.rtcp_mux {
         out.push_str("a=rtcp-mux\r\n");
+    } else if let Some(port) = rtcp_port {
+        out.push_str(&format!("a=rtcp:{port}\r\n"));
     }
 }
 
@@ -389,12 +621,21 @@ pub async fn activate(
     match media.wait_connected(CONNECT_TIMEOUT).await {
         Ok(()) => info!("SIP ICE media connected"),
         Err(ipcam_ice::IceError::Timeout(_)) => {
-            let (audio_state, audio_pair, video_state, video_pair) = media.debug_state().await;
+            let (
+                audio_state,
+                audio_pair,
+                audio_rtcp_pair,
+                video_state,
+                video_pair,
+                video_rtcp_pair,
+            ) = media.debug_state().await;
             tracing::warn!(
                 ?audio_state,
                 ?audio_pair,
+                ?audio_rtcp_pair,
                 ?video_state,
                 ?video_pair,
+                ?video_rtcp_pair,
                 "ICE not connected yet, media keeps trying in background"
             );
         }
@@ -406,7 +647,25 @@ pub async fn activate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ipcam_sip::sdp::{PT_H264, PT_PCMA, PT_PCMU, build_av_offer, parse_offer_all};
+    use ipcam_sip::sdp::{PT_H264, PT_OPUS, PT_PCMA, PT_PCMU, build_av_offer, parse_offer_all};
+
+    /// 给测试 offer 加 a=group:BUNDLE + 每段 a=mid + a=rtcp-mux.
+    fn add_bundle_attrs(sdp: &str) -> String {
+        let mut out = String::with_capacity(sdp.len() + 128);
+        for raw in sdp.lines() {
+            let line = raw.trim_end_matches('\r');
+            out.push_str(line);
+            out.push_str("\r\n");
+            if line.starts_with("t=") {
+                out.push_str("a=group:BUNDLE 0 1\r\n");
+            } else if line.starts_with("m=audio") {
+                out.push_str("a=mid:0\r\na=rtcp-mux\r\n");
+            } else if line.starts_with("m=video") {
+                out.push_str("a=mid:1\r\na=rtcp-mux\r\n");
+            }
+        }
+        out
+    }
 
     /// 只有音频的 Linphone 风格 offer: Opus 动态 PT 96, 不带视频.
     fn audio_only_offer(ip: Ipv4Addr, port: u16) -> String {
@@ -428,7 +687,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sip_ice_offer_answer_roundtrip() {
         let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let offerer = match prepare(ip, None, true, true).await {
+        let offerer = match prepare(ip, None, true, true, true, true, false).await {
             Ok(local) => local,
             Err(_) => return, // libnice 不可用
         };
@@ -447,7 +706,7 @@ mod tests {
         let offer_ice = ipcam_ice::sdp::parse_offer(&offer).expect("offer ICE");
         assert!(offer_ice.video.is_some() && offer_ice.audio.is_some());
 
-        let mut answerer = match prepare(ip, None, false, true).await {
+        let mut answerer = match prepare(ip, None, false, true, true, true, false).await {
             Ok(local) => local,
             Err(_) => return,
         };
@@ -470,7 +729,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sip_ice_two_endpoints_connect() {
         let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let offerer = match prepare(ip, None, true, true).await {
+        let offerer = match prepare(ip, None, true, true, true, true, false).await {
             Ok(local) => local,
             Err(_) => return, // libnice 不可用
         };
@@ -484,7 +743,7 @@ mod tests {
         let offer = offerer.offer_sdp(&plain).expect("offer SDP");
         let parsed_offer = parse_offer_all(offer.as_bytes()).expect("parse offer");
 
-        let mut answerer = match prepare(ip, None, false, true).await {
+        let mut answerer = match prepare(ip, None, false, true, true, true, false).await {
             Ok(local) => local,
             Err(_) => return,
         };
@@ -531,7 +790,7 @@ mod tests {
             a=ice-ufrag:local\r\n\
             m=video 0 RTP/AVP 96\r\n\
             a=rtpmap:96 AV1/90000\r\n";
-        let out = mirror_offer_transport_attrs(answer, offer);
+        let out = mirror_offer_transport_attrs(answer, offer, None, Some(40003), false);
         assert!(
             !out.contains("a=group:BUNDLE"),
             "separate ICE agents must not claim BUNDLE:\n{out}"
@@ -550,6 +809,11 @@ mod tests {
             audio_pos < mux_pos && mux_pos < video_pos,
             "mux must stay on the audio m-line:\n{out}"
         );
+        let rtcp_pos = out.find("a=rtcp:40003").expect("video a=rtcp");
+        assert!(
+            rtcp_pos > video_pos,
+            "non-mux video must get a=rtcp after m=video:\n{out}"
+        );
         assert!(out.contains("a=rtpmap:96 opus/48000/2"), "answer:\n{out}");
     }
 
@@ -557,7 +821,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sip_ice_audio_only_opus_pt_96_roundtrip() {
         let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let offerer = match prepare(ip, None, true, false).await {
+        let offerer = match prepare(ip, None, true, false, true, true, false).await {
             Ok(local) => local,
             Err(_) => return, // libnice 不可用
         };
@@ -571,7 +835,7 @@ mod tests {
         assert!(offer_ice.audio.is_some());
         assert!(offer_ice.video.is_none());
 
-        let mut answerer = match prepare(ip, None, false, false).await {
+        let mut answerer = match prepare(ip, None, false, false, true, true, false).await {
             Ok(local) => local,
             Err(_) => return,
         };
@@ -599,7 +863,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sip_ice_audio_only_two_endpoints_connect() {
         let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let offerer = match prepare(ip, None, true, false).await {
+        let offerer = match prepare(ip, None, true, false, true, true, false).await {
             Ok(local) => local,
             Err(_) => return, // libnice 不可用
         };
@@ -607,7 +871,7 @@ mod tests {
         let offer = offerer.offer_sdp(&plain).expect("offer SDP");
         let parsed_offer = parse_offer_all(offer.as_bytes()).expect("parse offer");
 
-        let mut answerer = match prepare(ip, None, false, false).await {
+        let mut answerer = match prepare(ip, None, false, false, true, true, false).await {
             Ok(local) => local,
             Err(_) => return,
         };
@@ -629,5 +893,164 @@ mod tests {
         let (a, b) = tokio::join!(offerer.wait_connected(), answerer.wait_connected());
         a.expect("offerer connected");
         b.expect("answerer connected");
+    }
+
+    /// 非 mux: agent 必须有两个 component, offer 带 component 2 候选和
+    /// 本地 a=rtcp; answer 侧 mirror 仍写回同一个 RTCP 端口.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_mux_prepare_writes_component2_and_rtcp_ports() {
+        let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        let Ok(mut local) = prepare(ip, None, true, true, false, false, false).await else {
+            return; // libnice 不可用
+        };
+        assert!(local.audio_rtcp_port > 0, "audio RTCP port");
+        assert!(local.video_rtcp_port > 0, "video RTCP port");
+
+        let plain = build_av_offer(
+            IpAddr::V4(ip),
+            local.audio_port,
+            local.video_port,
+            &[PT_OPUS],
+        )
+        .to_string();
+        let offer = local.offer_sdp(&plain).expect("offer SDP");
+        assert!(
+            offer.contains(&format!("a=rtcp:{}", local.audio_rtcp_port)),
+            "audio a=rtcp missing:\n{offer}"
+        );
+        assert!(
+            offer.contains(&format!("a=rtcp:{}", local.video_rtcp_port)),
+            "video a=rtcp missing:\n{offer}"
+        );
+        assert!(
+            offer.contains(" 2 UDP "),
+            "component 2 candidate missing:\n{offer}"
+        );
+
+        let parsed = parse_offer_all(offer.as_bytes()).expect("parse offer");
+        let audio_transport = &parsed.audio.as_ref().expect("audio offer").transport;
+        assert!(!audio_transport.rtcp_mux);
+        assert_eq!(audio_transport.rtcp_port, Some(local.audio_rtcp_port));
+
+        let answer = local
+            .answer_sdp(&parsed, ip)
+            .expect("answer build")
+            .expect("ICE answer");
+        let answer = mirror_offer_transport_attrs(
+            &answer,
+            &offer,
+            local.audio_rtcp_endpoint(),
+            local.video_rtcp_endpoint(),
+            false,
+        );
+        assert!(
+            answer.contains(&format!("a=rtcp:{}", local.audio_rtcp_port)),
+            "answer audio a=rtcp missing:\n{answer}"
+        );
+        assert!(
+            answer.contains(&format!("a=rtcp:{}", local.video_rtcp_port)),
+            "answer video a=rtcp missing:\n{answer}"
+        );
+    }
+
+    /// 真 BUNDLE offer: 单 agent/同端口, answer 写回 a=group:BUNDLE +
+    /// a=mid, 两路 media 共用一个 5-tuple, 且音频 component 能连通.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bundle_offer_answer_uses_single_agent() {
+        let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        let Ok(offerer) = prepare(ip, None, true, true, true, true, true).await else {
+            return; // libnice 不可用
+        };
+        assert!(offerer.bundle);
+        assert_eq!(offerer.audio_port, offerer.video_port);
+        assert!(offerer.video_agent.is_none(), "bundle reuses audio agent");
+
+        let plain = format!(
+            "v=0\r\n\
+             o=- 1 1 IN IP4 {ip}\r\n\
+             s=-\r\n\
+             c=IN IP4 {ip}\r\n\
+             t=0 0\r\n\
+             m=audio {port} RTP/AVP 111\r\n\
+             a=rtpmap:111 opus/48000/2\r\n\
+             a=sendrecv\r\n\
+             m=video {port} RTP/AVP 96\r\n\
+             a=rtpmap:96 H264/90000\r\n\
+             a=sendrecv\r\n",
+            port = offerer.audio_port
+        );
+        let offer = offerer.offer_sdp(&plain).expect("offer SDP");
+        let offer = add_bundle_attrs(&offer);
+        assert!(offer_requests_bundle(&offer), "offer must parse as BUNDLE");
+
+        let parsed = parse_offer_all(offer.as_bytes()).expect("parse bundle offer");
+        let mut answerer = prepare(ip, None, false, true, true, true, true)
+            .await
+            .expect("answerer");
+        let answer = answerer
+            .answer_sdp(&parsed, ip)
+            .expect("answer build")
+            .expect("ICE answer");
+        let answer = mirror_offer_transport_attrs(&answer, &offer, None, None, true);
+        assert!(answer.contains("a=group:BUNDLE 0 1"), "answer:\n{answer}");
+        assert!(answer.contains("a=mid:0") && answer.contains("a=mid:1"));
+        assert_eq!(
+            answerer.audio_port, answerer.video_port,
+            "BUNDLE m-lines share one port"
+        );
+
+        answerer.add_remote(&offer).await.expect("answerer remote");
+        offerer.add_remote(&answer).await.expect("offerer remote");
+        let (a, b) = tokio::join!(
+            offerer.audio_agent().attach_recv(|_| {}),
+            answerer.audio_agent().attach_recv(|_| {}),
+        );
+        a.expect("offerer audio attach");
+        b.expect("answerer audio attach");
+        let (a, b) = tokio::join!(offerer.wait_connected(), answerer.wait_connected());
+        a.expect("offerer connected");
+        b.expect("answerer connected");
+    }
+
+    #[test]
+    fn plain_answer_mirrors_rtcp_transport() {
+        let answer = "v=0\r\n\
+             o=- 1 1 IN IP4 192.168.2.109\r\n\
+             s=-\r\n\
+             c=IN IP4 192.168.2.109\r\n\
+             t=0 0\r\n\
+             m=audio 40000 RTP/AVP 0\r\n\
+             a=rtpmap:0 PCMU/8000\r\n\
+             m=video 40002 RTP/AVP 96\r\n\
+             a=rtpmap:96 H264/90000\r\n";
+        let non_mux_offer = "v=0\r\n\
+             o=- 1 1 IN IP4 192.168.2.109\r\n\
+             s=-\r\n\
+             c=IN IP4 192.168.2.109\r\n\
+             t=0 0\r\n\
+             m=audio 6000 RTP/AVP 0\r\n\
+             a=rtpmap:0 PCMU/8000\r\n\
+             a=rtcp:6001 IN IP4 192.168.2.109\r\n\
+             m=video 6200 RTP/AVP 96\r\n\
+             a=rtpmap:96 H264/90000\r\n\
+             a=rtcp:6201 IN IP4 192.168.2.109\r\n";
+        let offer = parse_offer_all(non_mux_offer.as_bytes()).expect("parse non-mux offer");
+        let out = answer_transport_attrs(answer, &offer, Some(40001), Some(40003));
+        assert!(out.contains("a=rtcp:40001"), "audio a=rtcp:\n{out}");
+        assert!(out.contains("a=rtcp:40003"), "video a=rtcp:\n{out}");
+        assert!(!out.contains("a=rtcp-mux"), "must stay non-mux:\n{out}");
+        assert!(!out.contains("a=group:BUNDLE"), "no BUNDLE:\n{out}");
+
+        let mux_offer = non_mux_offer
+            .replace("a=rtcp:6001 IN IP4 192.168.2.109\r\n", "a=rtcp-mux\r\n")
+            .replace("a=rtcp:6201 IN IP4 192.168.2.109\r\n", "a=rtcp-mux\r\n");
+        let offer = parse_offer_all(mux_offer.as_bytes()).expect("parse mux offer");
+        let out = answer_transport_attrs(answer, &offer, Some(40001), Some(40003));
+        assert!(out.contains("a=rtcp-mux"), "mux mirror:\n{out}");
+        assert!(
+            !out.contains("a=rtcp:40001"),
+            "mux must not add a=rtcp:\n{out}"
+        );
+        assert!(!out.contains("a=group:BUNDLE"), "no BUNDLE:\n{out}");
     }
 }

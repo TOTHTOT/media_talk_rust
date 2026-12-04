@@ -96,8 +96,11 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
         let local = ice::prepare(
             ctx.base.local,
             ctx.base.call.ice.stun.clone(),
-            true, // 主叫 = offerer = controlling
-            true, // 本端 offer 固定带 H264 视频路
+            true,  // 主叫 = offerer = controlling
+            true,  // 本端 offer 固定带 H264 视频路
+            false, // 主叫 offer 默认非 mux (component 2)
+            false,
+            false, // 主叫默认不主动提 BUNDLE
         )
         .await?;
         let ports = local.ports();
@@ -128,9 +131,16 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
         ports.video,
         &[PT_PCMU, PT_PCMA],
     );
+    // 普通 RTP 默认非 mux, 把本端 RTCP 端口写进 offer, 与 answer 的
+    // a=rtcp 对称; 门口机/话机按该端口回 RR/SR.
+    let offer = ice::inject_rtcp_ports(
+        &offer.to_string(),
+        sockets.audio_rtcp_port(),
+        sockets.video_rtcp_port(),
+    );
     info!(%ctx.callee, ?ports, "calling, SDP offer:\n{offer}");
     Ok(OutgoingOffer {
-        bytes: offer.to_string().into_bytes(),
+        bytes: offer.into_bytes(),
         transport: OutgoingTransport::Rtp { ports, sockets },
     })
 }

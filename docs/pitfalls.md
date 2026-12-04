@@ -521,6 +521,11 @@ SR 参与 NTP 对齐, 还必须请求一个空的 `recv_rtcp_sink` pad, 否则
 `rtpfunnel` (只收 RTP, 会释放 RTCP pad). 详见
 [av-sync.md](av-sync.md) 5.7.
 
+**落地**: SIP 普通 RTP 接收 (`RtpRecvConfig.sip`) 与 ICE 媒体
+(`ice_media`) 都已接 rtpbin; ICE 发送的 SR、对端 PLI 触发关键帧、
+真 BUNDLE 的单 agent/`rtpfunnel` 发送都有无头回归. ICE 视频 tap 已改
+`sync=true`. 普通 RTP 发送仍未接 rtpbin, 见 av-sync.md 5.8.
+
 完整机制 (`render_time` 推导、各 sink 的 sync 现状、rtpbin 接线与前提)
 见 [av-sync.md](av-sync.md).
 

@@ -6,6 +6,45 @@ use ipcam_core::{AudioCodec, VideoCodec};
 
 use crate::GstStreamError;
 
+/// SIP 通话接收的 rtpbin 选项. `None` = 旧直连 depay 路径 (录像/监控不变);
+/// 只有 SIP/ICE 媒体会话打开它, 用 jitterbuffer + RTCP SR 做音画同步.
+#[derive(Clone)]
+pub struct SipRecvConfig {
+    /// 音频 m-line 的 RTP payload type (answer 协商值).
+    pub audio_pt: u8,
+    /// 视频 m-line 的 RTP payload type (answer 协商值).
+    pub video_pt: u8,
+    /// 非 mux 时独立 RTCP 端口用的共享 socket; mux 时不使用.
+    pub audio_rtcp_socket: Option<crate::SharedUdpSocket>,
+    pub video_rtcp_socket: Option<crate::SharedUdpSocket>,
+    /// 对端是否声明 a=rtcp-mux: mux 时 RTCP 与 RTP 同一个 socket, 只请求
+    /// 空 recv_rtcp_sink 建立 sync_src 路径.
+    pub audio_rtcp_mux: bool,
+    pub video_rtcp_mux: bool,
+    /// rtpbin 的 ntp-sync; 必须显式开, 老版本文档默认值与实现不一致.
+    pub ntp_sync: bool,
+    /// jitterbuffer 目标延迟 (ms), 0 用 rtpbin 默认值.
+    pub latency_ms: u32,
+    /// true = 音视频共用 session 0 (真 BUNDLE: 单 5-tuple/单 rtpbin session).
+    pub bundle: bool,
+}
+
+impl std::fmt::Debug for SipRecvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SipRecvConfig")
+            .field("audio_pt", &self.audio_pt)
+            .field("video_pt", &self.video_pt)
+            .field("audio_rtcp_socket", &self.audio_rtcp_socket.is_some())
+            .field("video_rtcp_socket", &self.video_rtcp_socket.is_some())
+            .field("audio_rtcp_mux", &self.audio_rtcp_mux)
+            .field("video_rtcp_mux", &self.video_rtcp_mux)
+            .field("ntp_sync", &self.ntp_sync)
+            .field("latency_ms", &self.latency_ms)
+            .field("bundle", &self.bundle)
+            .finish()
+    }
+}
+
 /// RTP 接收器配置: 收进的两路媒体可存盘/本地播放, 单开或同时开.
 #[derive(Clone)]
 pub struct RtpRecvConfig {
@@ -21,6 +60,8 @@ pub struct RtpRecvConfig {
     /// (监听端口, 协商出的 codec); None = 不收音频.
     /// 存盘时 G.711 会解码后转 opus 进 mp4 (mp4 容器不认 G.711 载荷)
     pub audio: Option<(u16, AudioCodec)>,
+    /// SIP 通话时走 rtpbin (jitterbuffer + RTCP SR 同步); None = 旧路径.
+    pub sip: Option<SipRecvConfig>,
     /// 视频帧 tap: Some 时视频解码后经 appsink 吐 RGBA 裸帧给回调
     /// (GUI 纹理通路), 取代 autovideosink 播放分支; 不影响音频 playback
     /// 和存盘. 回调跑在 GStreamer 流线程, 别在里面碰 UI 状态
@@ -52,6 +93,7 @@ impl std::fmt::Debug for RtpRecvConfig {
             .field("playback", &self.playback)
             .field("video", &self.video)
             .field("audio", &self.audio)
+            .field("sip", &self.sip)
             .field("video_tap", &self.video_tap.as_ref().map(|_| "..."))
             .field("tap_max_width", &self.tap_max_width)
             .field("video_socket", &self.video_socket.is_some())

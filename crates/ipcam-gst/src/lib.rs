@@ -29,7 +29,7 @@ pub use ingest::stats::{GstStreamHandle, StreamState, StreamStats, StreamTermina
 pub use ingest::tap::{AudioChunkSink, RawAudioChunk, RawTaps, RawVideoFrame, VideoFrameSink};
 pub use ipcam_core::AudioCodec;
 pub use pkt_stats::PktStats;
-pub use rtp_recv::{RtpReceiver, RtpRecvConfig, start_rtp_receiver};
+pub use rtp_recv::{RtpReceiver, RtpRecvConfig, SipRecvConfig, start_rtp_receiver};
 pub use rtp_send::{
     AudioDest, RtpDest, RtpSendConfig, RtpSender, TrackSource, parse_track_source,
     sendable_audio_codec, start_rtp_sender,

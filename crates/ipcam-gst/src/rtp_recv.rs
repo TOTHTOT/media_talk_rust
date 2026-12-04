@@ -21,5 +21,5 @@
 mod config;
 mod receiver;
 
-pub use config::RtpRecvConfig;
+pub use config::{RtpRecvConfig, SipRecvConfig};
 pub use receiver::{RtpReceiver, start_rtp_receiver};

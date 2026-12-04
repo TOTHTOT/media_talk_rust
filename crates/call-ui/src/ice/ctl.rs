@@ -362,6 +362,9 @@ fn begin_ice_media(
             video_pt: Some(VIDEO_PT),
         },
         max_width: sources.max_width,
+        audio_rtcp_mux: true,
+        video_rtcp_mux: true,
+        bundle: false,
         taps: RawTaps {
             video: Some(tap.clone()),
             audio: None,

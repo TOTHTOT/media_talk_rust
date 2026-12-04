@@ -177,6 +177,16 @@ pub fn append_ice(
 /// 本端某个媒体 (video/audio) 的默认 RTP 端点: 指定网卡上的首个 UDP
 /// host 候选. 用于 SIP SDP 的 `m=` 端口 (ICE 失败回退普通 RTP 时复用).
 pub fn media_endpoint(blob: &IceBlob, ip: std::net::IpAddr) -> Option<std::net::SocketAddr> {
+    media_endpoint_for_component(blob, ip, 1)
+}
+
+/// 与 [`media_endpoint`] 相同, 但按 component 取端口:
+/// RTP=1, RTCP=2. 非 mux 的 answer `a=rtcp` 用 component 2.
+pub fn media_endpoint_for_component(
+    blob: &IceBlob,
+    ip: std::net::IpAddr,
+    component: u32,
+) -> Option<std::net::SocketAddr> {
     blob.as_str().lines().find_map(|raw| {
         let fields: Vec<&str> = raw
             .trim()
@@ -184,7 +194,11 @@ pub fn media_endpoint(blob: &IceBlob, ip: std::net::IpAddr) -> Option<std::net::
             .split_whitespace()
             .collect();
         // foundation component transport priority addr port typ kind
-        if fields.len() < 8 || fields[1] != "1" || fields[2] != "UDP" || fields[7] != "host" {
+        if fields.len() < 8
+            || fields[1].parse::<u32>().ok() != Some(component)
+            || fields[2] != "UDP"
+            || fields[7] != "host"
+        {
             return None;
         }
         let addr: std::net::IpAddr = fields[4].parse().ok()?;
@@ -289,7 +303,7 @@ fn apply_ice_line(part: &mut IcePart, line: &str) {
         return;
     }
     if line.starts_with("a=candidate:")
-        && candidate_component(line).is_none_or(|component| component == 1)
+        && candidate_component(line).is_none_or(|component| matches!(component, 1 | 2))
         && candidate_is_udp(line)
     {
         part.candidates.push(line.to_string());
@@ -369,19 +383,28 @@ fn ice_only_blob(part: &IcePart) -> IceBlob {
 
 impl IcePart {
     fn first_udp_candidate(&self) -> Option<(String, u16)> {
-        self.candidates.iter().find_map(|line| {
-            let fields: Vec<&str> = line
-                .strip_prefix("a=candidate:")?
-                .split_whitespace()
-                .collect();
-            // foundation component transport priority addr port typ ...
-            if fields.len() < 6 || fields[2] != "UDP" {
-                return None;
-            }
-            let addr = fields[4].to_string();
-            let port = fields[5].parse().ok()?;
-            Some((addr, port))
-        })
+        let find = |component: Option<u32>| {
+            self.candidates.iter().find_map(|line| {
+                let fields: Vec<&str> = line
+                    .strip_prefix("a=candidate:")?
+                    .split_whitespace()
+                    .collect();
+                // foundation component transport priority addr port typ ...
+                if fields.len() < 6 || fields[2] != "UDP" {
+                    return None;
+                }
+                if component
+                    .is_some_and(|component| fields[1].parse::<u32>().ok() != Some(component))
+                {
+                    return None;
+                }
+                let addr = fields[4].to_string();
+                let port = fields[5].parse().ok()?;
+                Some((addr, port))
+            })
+        };
+        // m=- 行必须是 RTP component 1 的端口; 没有 1 时才退回第一个 UDP.
+        find(Some(1)).or_else(|| find(None))
     }
 }
 
@@ -542,5 +565,44 @@ mod tests {
         assert!(!sdp.contains("m=audio"));
         let remote = parse_offer(&sdp).unwrap();
         assert!(remote.audio.is_none());
+    }
+
+    #[test]
+    fn keeps_component2_candidates_and_endpoints() {
+        let local = IceBlob::from_sdp(
+            "m=- 0 ICE/SDP\n\
+             c=IN IP4 192.168.2.109\n\
+             a=ice-ufrag:abcd\n\
+             a=ice-pwd:efghEFGHefghEFGHefgh\n\
+             a=candidate:1 1 UDP 2015363327 192.168.2.109 5000 typ host\n\
+             a=candidate:2 2 UDP 2015363326 192.168.2.109 5001 typ host\n"
+                .into(),
+        );
+        let ip = "192.168.2.109".parse().unwrap();
+        assert_eq!(
+            media_endpoint(&local, ip),
+            Some(std::net::SocketAddr::new(ip, 5000))
+        );
+        assert_eq!(
+            media_endpoint_for_component(&local, ip, 2),
+            Some(std::net::SocketAddr::new(ip, 5001))
+        );
+
+        let remote_sdp = "v=0\r\n\
+            o=- 1 1 IN IP4 192.168.2.109\r\n\
+            s=-\r\n\
+            c=IN IP4 192.168.2.109\r\n\
+            t=0 0\r\n\
+            m=audio 5000 RTP/AVP 96\r\n\
+            a=rtpmap:96 opus/48000/2\r\n\
+            a=ice-ufrag:abcd\r\n\
+            a=ice-pwd:efghEFGHefghEFGHefgh\r\n\
+            a=candidate:1 1 UDP 2015363327 192.168.2.109 5000 typ host\r\n\
+            a=candidate:2 2 UDP 2015363326 192.168.2.109 5001 typ host\r\n\
+            a=end-of-candidates\r\n";
+        let remote = parse_offer(remote_sdp).unwrap();
+        let audio = remote.audio.expect("audio ICE");
+        assert!(audio.as_str().contains(" 1 UDP "));
+        assert!(audio.as_str().contains(" 2 UDP "));
     }
 }
