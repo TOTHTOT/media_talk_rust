@@ -106,15 +106,19 @@ async fn main() -> Result<()> {
     // 端口绑定失败或 INVITE 期间的早期媒体也不会吃到 ICMP unreachable
     let audio_rtp_sock = ipcam_gst::bind_udp_socket(IpAddr::V4(local), 0)?;
     let video_rtp_sock = ipcam_gst::bind_udp_socket(IpAddr::V4(local), 0)?;
+    let audio_rtcp_sock = ipcam_gst::bind_udp_socket(IpAddr::V4(local), 0)?;
+    let video_rtcp_sock = ipcam_gst::bind_udp_socket(IpAddr::V4(local), 0)?;
     let audio_port = ipcam_gst::udp_socket_port(&audio_rtp_sock)?;
     let video_port = ipcam_gst::udp_socket_port(&video_rtp_sock)?;
+    let audio_rtcp_port = ipcam_gst::udp_socket_port(&audio_rtcp_sock)?;
+    let video_rtcp_port = ipcam_gst::udp_socket_port(&video_rtcp_sock)?;
     let offer = build_av_offer(
         IpAddr::V4(local),
         audio_port,
         video_port,
         &[PT_PCMU, PT_PCMA],
     );
-    let mut offer_text = offer.to_string();
+    let mut offer_text = add_rtcp_ports(&offer.to_string(), audio_rtcp_port, video_rtcp_port);
     if args.recv_only {
         offer_text = offer_text.replace("a=sendrecv", "a=recvonly");
     }
@@ -151,8 +155,12 @@ async fn main() -> Result<()> {
         }
         r = call_until_hangup(
             dialog_layer, invite_option, state_sender, video_src, audio_src,
-            args.max_width, (audio_port, video_port), (audio_rtp_sock, video_rtp_sock),
-            args.recv_only, args.duration,
+            args.max_width,
+            (audio_port, video_port),
+            (audio_rtp_sock, video_rtp_sock),
+            (audio_rtcp_sock, video_rtcp_sock),
+            args.recv_only,
+            args.duration,
         ) => {
             if let Err(e) = r {
                 warn!(error = ?e, "call failed");
@@ -163,6 +171,21 @@ async fn main() -> Result<()> {
     // 通话结束（或出错）后走标准退出：注销 + 收尾
     info!("stopping (unregister)");
     client.shutdown(reg).await
+}
+
+/// 在 m=audio/video 行后插入本端 RTCP 端口 (非 mux 对端按它回 SR).
+fn add_rtcp_ports(sdp: &str, audio: u16, video: u16) -> String {
+    let mut out = String::with_capacity(sdp.len() + 64);
+    for line in sdp.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line.starts_with("m=audio") {
+            out.push_str(&format!("a=rtcp:{audio}\r\n"));
+        } else if line.starts_with("m=video") {
+            out.push_str(&format!("a=rtcp:{video}\r\n"));
+        }
+    }
+    out
 }
 
 /// INVITE → 等最终响应 → 解析协商结果 → 起接收器播放对端音视频 + 起
@@ -178,6 +201,8 @@ async fn call_until_hangup(
     rtp_ports: (u16, u16),
     // 共享 RTP socket: 收发管线经它对称收发, 全程持有
     rtp_sockets: (ipcam_gst::SharedUdpSocket, ipcam_gst::SharedUdpSocket),
+    // 非 mux RTCP socket: rtpbin 从 component 2 收对端 SR/RR
+    rtcp_sockets: (ipcam_gst::SharedUdpSocket, ipcam_gst::SharedUdpSocket),
     recv_only: bool,
     duration: u64,
 ) -> Result<()> {
@@ -198,11 +223,22 @@ async fn call_until_hangup(
 
     // 收端: 播放对端音视频 (双向对讲的听路), udpsrc 直接用共享 socket
     let (audio_sock, video_sock) = rtp_sockets;
+    let (audio_rtcp_sock, video_rtcp_sock) = rtcp_sockets;
     let (audio_port, video_port) = rtp_ports;
     let receiver = match ipcam_gst::start_rtp_receiver(ipcam_gst::RtpRecvConfig {
         path: None,
         playback: true,
-        sip: None,
+        sip: Some(ipcam_gst::SipRecvConfig {
+            audio_pt: peers.audio.as_ref().map(|p| p.payload_type).unwrap_or(0),
+            video_pt: peers.video.as_ref().map(|p| p.payload_type).unwrap_or(96),
+            audio_rtcp_socket: peers.audio.as_ref().map(|_| audio_rtcp_sock),
+            video_rtcp_socket: peers.video.as_ref().map(|_| video_rtcp_sock),
+            audio_rtcp_mux: peers.audio.as_ref().is_some_and(|p| p.transport.rtcp_mux),
+            video_rtcp_mux: peers.video.as_ref().is_some_and(|p| p.transport.rtcp_mux),
+            ntp_sync: true,
+            latency_ms: 200,
+            bundle: false,
+        }),
         video_tap: None,
         tap_max_width: None,
         audio: peers
