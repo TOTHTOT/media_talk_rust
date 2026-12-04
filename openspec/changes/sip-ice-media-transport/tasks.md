@@ -11,7 +11,7 @@
 - [x] 0.9 spike：主动发 PLI。结论：`rtph264depay request-keyframe` 不自动发 PLI（事件缺 ssrc/payload，且需要源 RTCP 地址）；Phase D 必须做显式桥接
 - [x] 0.10 spike：`funnel` + `nicesink`。`funnel`/`udpsink` 与 `nicesink(2)` 已分别验证；组合留 Phase C 回归
 - [ ] 0.11 板上复核：1.24.13 的 mux 接收、`funnel` 发送、`nicesrc(2)`、PLI/FIR
-- [x] 0.12 真机 1002：非 mux，audio PCMU/8000，video H264，`a=rtcp:6001/6201`；ICE Opus-only 不兼容，待 Q7
+- [x] 0.12 真机 1002：非 mux，audio PCMU/8000，video H264，`a=rtcp:6001/6201`；已定门口机只走 SIP，ICE 的 PCMU 后续再评估
 
 ## 1. TransportSpec 与 SDP
 
@@ -91,3 +91,4 @@ TURN 不在本期；后续单独立项：`IceConfig` TURN、libnice relay 候选
 - [ ] 8.6 真机：Android 默认 offer、桌面 Bundle 开/关、PBX recording 开/关、BUNDLE 通话
 - [ ] 8.7 真机：RK3566 上 latency/CPU/唇音同步
 - [ ] 8.8 更新 `docs/av-sync.md`、`docs/pitfalls.md`、README 已知问题 12/13/14
+- [ ] 8.9 真机 1002 SIP 普通 RTP：PCMU/H264 + `a=rtcp` 非 mux；recvonly 无本端发送

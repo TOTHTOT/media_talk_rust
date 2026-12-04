@@ -147,11 +147,10 @@ answer（来自 192.168.11.168）：
 
 影响：
 
-- 真实门禁机是 **非 mux + PCMU**；当前 ICE 路径只支持 Opus/H264，
-  不能直接和这台设备走 ICE。
-- 它的 `a=rtcp:6001/6201` 正好是 Phase A/B 的真实非 mux 测试目标。
-- 门禁机是否只走 SIP 普通 RTP（PCMU），还是要把 PCMU 加进 ICE 媒体链，
-  见 Q7。
+- 已定：门口机只走 SIP 普通 RTP（PCMU/H264），不走 ICE；
+  ICE 只给手机用，本期只支持 Opus/H264。
+- 它的 `a=rtcp:6001/6201` 正好是 SIP 普通 RTP 非 mux RTCP 的真实测试目标。
+- ICE 的 PCMU 后续再评估，不在本期范围。
 
 #### 8. 参考实现
 
@@ -401,14 +400,9 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 3. **真 BUNDLE**：本期做（阶段 F）。
 4. **TURN**：本期不做，后置。
 5. **发送侧 SR**：必须。
-6. **编解码（待复核）**：原定只支持 Opus/H264；2026-12-04 实测 1002 是 PCMU/H264。
-
-### 待定（2026-12-04 实测）
-
-7. **门禁机 1002 的 PCMU**：真实设备 audio 是 PCMU/8000，不是 Opus。
-   - 若门禁机只走 SIP 普通 RTP：现有 `rtp_recv` 已支持 PCMU，本期不用改 ICE 编解码。
-   - 若要门禁机也走 ICE：需要给 ICE 媒体链加 PCMU
-     （`rtppcmupay`/`rtppcmudepay` + 动态 PT），并重新评估 Q6。
+6. **编解码**：门口机 SIP 走 PCMU/H264；ICE 只给手机用，本期只支持 Opus/H264。
+7. **门禁机 1002 的 PCMU**：已定门禁机只走 SIP 普通 RTP，现有链路已支持 PCMU；
+   ICE 的 PCMU 后续再评估，不在本期范围。
 
 ### P1（实现前 spike）
 

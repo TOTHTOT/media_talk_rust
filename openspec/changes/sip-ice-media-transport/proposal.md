@@ -51,7 +51,8 @@
 - 真 BUNDLE：本期做（阶段 F）。
 - TURN：本期不做，后置。
 - 发送侧 RTCP SR：必须。
-- 编解码：原定只支持 Opus/H264；2026-12-04 实测 1002 是 PCMU/H264，需确认门禁机是否只走 SIP（见 design Q7）。
+- 门口机只走 SIP；ICE 只用于手机通话。
+- 编解码：门口机 SIP 走 PCMU/H264；ICE 本期只支持 Opus/H264；ICE 的 PCMU 后续再评估。
 
 ## Capabilities
 
