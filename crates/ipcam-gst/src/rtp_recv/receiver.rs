@@ -810,6 +810,17 @@ mod tests {
         dir
     }
 
+    fn rtp_packet(pt: u8, ssrc: u32, seq: u16, timestamp: u32, payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 12 + payload.len()];
+        buf[0] = 0x80;
+        buf[1] = pt;
+        buf[2..4].copy_from_slice(&seq.to_be_bytes());
+        buf[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        buf[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        buf[12..].copy_from_slice(payload);
+        buf
+    }
+
     /// GUI 视频通路: 视频帧经 appsink tap 回调吐 RGBA 裸帧 (不进 autovideosink).
     /// 环回发 H264, tap 必须收到帧; tap_max_width=160 时 videoscale 降采样
     /// (保持宽高比), 宽高必须是 320x240 缩下来的 160x120
@@ -1042,5 +1053,331 @@ mod tests {
 
         assert!(video > 30, "video track not receiving ({video} packets)");
         assert!(bytes > 1000, "video-only ts not written ({bytes} bytes)");
+    }
+
+    /// BUNDLE 形态的单 session 双 PT: 音频 48k/PT 111 与视频 90k/PT 96
+    /// 走同一个 `rtpbin.recv_rtp_sink_0`; `request-pt-map` 必须按 PT 返回
+    /// 正确的 clock-rate, 并创建两个 `recv_rtp_src` 输出.
+    #[test]
+    fn rtpbin_single_session_handles_audio_video_pt() {
+        use gstreamer_app as gst_app;
+
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("rtpbin").is_none() {
+            return;
+        }
+
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder()
+            .caps(&gst::Caps::builder("application/x-rtp").build())
+            .format(gst::Format::Time)
+            .is_live(true)
+            .build();
+        let rtpbin = gst::ElementFactory::make("rtpbin").build().unwrap();
+        rtpbin.set_property("latency", 20u32);
+        let video_sink = gst_app::AppSink::builder()
+            .sync(false)
+            .max_buffers(16)
+            .build();
+        let audio_sink = gst_app::AppSink::builder()
+            .sync(false)
+            .max_buffers(16)
+            .build();
+
+        let video_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let audio_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let video_count = video_count.clone();
+            video_sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |_sink| {
+                        video_count.fetch_add(1, Ordering::Relaxed);
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
+        {
+            let audio_count = audio_count.clone();
+            audio_sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |_sink| {
+                        audio_count.fetch_add(1, Ordering::Relaxed);
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
+
+        let pt_seen = Arc::new(parking_lot::Mutex::new(Vec::<u32>::new()));
+        let pt_seen_cb = pt_seen.clone();
+        rtpbin.connect("request-pt-map", false, move |values| {
+            let pt = values[2].get::<u32>().ok()?;
+            pt_seen_cb.lock().push(pt);
+            let caps = match pt {
+                96 => gst::Caps::builder("application/x-rtp")
+                    .field("media", "video")
+                    .field("clock-rate", 90_000i32)
+                    .field("encoding-name", "H264")
+                    .field("payload", 96i32)
+                    .build(),
+                111 => gst::Caps::builder("application/x-rtp")
+                    .field("media", "audio")
+                    .field("clock-rate", 48_000i32)
+                    .field("encoding-name", "OPUS")
+                    .field("payload", 111i32)
+                    .build(),
+                _ => return None,
+            };
+            Some(caps.to_value())
+        });
+
+        let video_sink_cb = video_sink.clone();
+        let audio_sink_cb = audio_sink.clone();
+        rtpbin.connect_pad_added(move |_bin, pad| {
+            let name = pad.name();
+            let sink: &gst::Element = if name.ends_with("_96") {
+                video_sink_cb.upcast_ref()
+            } else if name.ends_with("_111") {
+                audio_sink_cb.upcast_ref()
+            } else {
+                return;
+            };
+            let sink_pad = sink.static_pad("sink").unwrap();
+            let _ = pad.link(&sink_pad);
+        });
+
+        let src_el = src.clone().upcast::<gst::Element>();
+        let video_el = video_sink.clone().upcast::<gst::Element>();
+        let audio_el = audio_sink.clone().upcast::<gst::Element>();
+        pipeline
+            .add_many([&src_el, &rtpbin, &video_el, &audio_el])
+            .unwrap();
+        let sink_pad = rtpbin.request_pad_simple("recv_rtp_sink_0").unwrap();
+        src.static_pad("src").unwrap().link(&sink_pad).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        for i in 0..20u16 {
+            let pts = gst::ClockTime::from_mseconds(u64::from(i) * 20);
+            let mut video =
+                gst::Buffer::from_slice(rtp_packet(96, 0x1111_1111, i, 9_000 * u32::from(i), b"v"));
+            video.get_mut().unwrap().set_pts(pts);
+            src.push_buffer(video).unwrap();
+            let mut audio =
+                gst::Buffer::from_slice(rtp_packet(111, 0x2222_2222, i, 960 * u32::from(i), b"a"));
+            audio.get_mut().unwrap().set_pts(pts);
+            src.push_buffer(audio).unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let video = video_count.load(Ordering::Relaxed);
+            let audio = audio_count.load(Ordering::Relaxed);
+            if video > 0 && audio > 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                pipeline.set_state(gst::State::Null).ok();
+                panic!("rtpbin did not output both PTs: video={video}, audio={audio}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let video = video_count.load(Ordering::Relaxed);
+        let audio = audio_count.load(Ordering::Relaxed);
+        let seen = pt_seen.lock().clone();
+        pipeline.set_state(gst::State::Null).ok();
+
+        assert!(video > 0, "video PT not delivered");
+        assert!(audio > 0, "audio PT not delivered");
+        assert!(seen.contains(&96), "request-pt-map missing PT 96: {seen:?}");
+        assert!(
+            seen.contains(&111),
+            "request-pt-map missing PT 111: {seen:?}"
+        );
+    }
+
+    /// 主动发 PLI 的 spike 起点. 0.9 结论: `rtph264depay request-keyframe`
+    /// 发的事件不带 ssrc/payload, `rtpsession` 不会自动发 PLI; 即使补字段
+    /// 并推到 `recv_rtp_src` peer, 还需要源 RTCP 地址. 保留为 Phase D
+    /// 显式桥接的回归起点, 目前 ignore.
+    #[ignore = "0.9: request-keyframe alone does not emit PLI; explicit bridge pending"]
+    #[test]
+    fn rtpbin_sends_pli_on_loss() {
+        use gstreamer_app as gst_app;
+
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        for element in ["rtpbin", "rtph264depay"] {
+            if gst::ElementFactory::find(element).is_none() {
+                return;
+            }
+        }
+
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder()
+            .caps(&gst::Caps::builder("application/x-rtp").build())
+            .format(gst::Format::Time)
+            .is_live(true)
+            .build();
+        let rtpbin = gst::ElementFactory::make("rtpbin").build().unwrap();
+        rtpbin.set_property("latency", 50u32);
+        rtpbin.set_property("do-lost", true);
+        let depay = gst::ElementFactory::make("rtph264depay").build().unwrap();
+        depay.set_property("request-keyframe", true);
+        depay.set_property("wait-for-keyframe", true);
+        let depay_sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        let rtcp_sink = gst_app::AppSink::builder().sync(false).build();
+
+        let pli_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let pli_seen = pli_seen.clone();
+            rtcp_sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                        let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let data = map.as_slice();
+                        // RTCP 可能是 compound: 跳过前面的 RR/SDES, 找 PT=206
+                        // 且 FMT=1 的 PSFB PLI.
+                        let mut offset = 0usize;
+                        while offset + 4 <= data.len() {
+                            let pt = data[offset + 1];
+                            let words =
+                                u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+                            if pt == 206 && (data[offset] & 0x1f) == 1 {
+                                pli_seen.store(true, Ordering::Relaxed);
+                            }
+                            offset += (words + 1) * 4;
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
+
+        rtpbin.connect("request-pt-map", false, |values| {
+            let pt = values[2].get::<u32>().ok()?;
+            if pt != 96 {
+                return None;
+            }
+            let caps = gst::Caps::builder("application/x-rtp")
+                .field("media", "video")
+                .field("clock-rate", 90_000i32)
+                .field("encoding-name", "H264")
+                .field("payload", 96i32)
+                .field("rtcp-fb-nack-pli", true)
+                .build();
+            Some(caps.to_value())
+        });
+
+        let depay_cb = depay.clone();
+        rtpbin.connect_pad_added(move |_bin, pad| {
+            if !pad.name().contains("recv_rtp_src") {
+                return;
+            }
+            let sink = depay_cb.static_pad("sink").unwrap();
+            let _ = pad.link(&sink);
+        });
+        let src_el = src.clone().upcast::<gst::Element>();
+        let depay_el = depay.clone().upcast::<gst::Element>();
+        let depay_sink_el = depay_sink.clone().upcast::<gst::Element>();
+        let rtcp_sink_el = rtcp_sink.clone().upcast::<gst::Element>();
+        pipeline
+            .add_many([&src_el, &rtpbin, &depay_el, &depay_sink_el, &rtcp_sink_el])
+            .unwrap();
+        let rtp_sink = rtpbin.request_pad_simple("recv_rtp_sink_0").unwrap();
+        src.static_pad("src").unwrap().link(&rtp_sink).unwrap();
+
+        // rtph264depay 的 request-keyframe 只发不带 ssrc/payload 的
+        // GstForceKeyUnit; rtpsession 需要这两个字段才会转 PLI. 先从
+        // rtpbin 拿到内部 rtpsession 的 recv_rtp_src, 桥接时直接推到
+        // 它的 peer (rtpptdemux.sink), 避免事件在 rtpbin 下游路径丢失.
+        let session = rtpbin
+            .emit_by_name::<Option<gst::Element>>("get-session", &[&0u32])
+            .expect("rtpbin session exists");
+        let session_src = session.static_pad("recv_rtp_src").unwrap();
+        let session_peer = session_src.peer().expect("rtpsession downstream peer");
+        eprintln!(
+            "bridge: session_src={} peer={} linked={}",
+            session_src.name(),
+            session_peer.name(),
+            session_peer.is_linked()
+        );
+        session_src.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_pad, info| {
+            if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
+                eprintln!(
+                    "bridge: session_src sees {:?} {:?}",
+                    event.type_(),
+                    event.structure().map(|s| s.name().to_string())
+                );
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let depay_sink_pad = depay.static_pad("sink").unwrap();
+        depay_sink_pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_pad, info| {
+            let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            if event.type_() != gst::EventType::CustomUpstream {
+                return gst::PadProbeReturn::Ok;
+            }
+            let Some(structure) = event.structure() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            if structure.name() != "GstForceKeyUnit" || structure.has_field("ssrc") {
+                return gst::PadProbeReturn::Ok;
+            }
+            eprintln!("bridge: got GstForceKeyUnit, adding ssrc/payload");
+            let mut structure = structure.to_owned();
+            structure.set("ssrc", 0x1234_5678u32);
+            structure.set("payload", 96u32);
+            let pushed = session_peer.push_event(gst::event::CustomUpstream::new(structure));
+            eprintln!("bridge: pushed augmented event to session peer: {pushed}");
+            gst::PadProbeReturn::Handled
+        });
+
+        let rtcp_src = rtpbin.request_pad_simple("send_rtcp_src_0").unwrap();
+        rtcp_src
+            .link(&rtcp_sink.static_pad("sink").unwrap())
+            .unwrap();
+        gst::Element::link_many([&depay_el, &depay_sink_el]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        // Sequence gap at 3: jitterbuffer do-lost → depayloader request-keyframe.
+        let payloads: &[&[u8]] = &[
+            &[0x65, 0x88, 0x84, 0x00],
+            &[0x41, 0x9a, 0x02],
+            &[0x41, 0x9a, 0x03],
+            &[0x41, 0x9a, 0x04],
+            &[0x41, 0x9a, 0x05],
+            &[0x41, 0x9a, 0x06],
+        ];
+        for (i, payload) in payloads.iter().enumerate() {
+            let seq = if i >= 2 {
+                (i + 2) as u16
+            } else {
+                (i + 1) as u16
+            };
+            let ts = 9_000 * i as u32;
+            let mut buf = gst::Buffer::from_slice(rtp_packet(96, 0x1234_5678, seq, ts, payload));
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(i as u64 * 33));
+            src.push_buffer(buf).unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !pli_seen.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = pli_seen.load(Ordering::Relaxed);
+        pipeline.set_state(gst::State::Null).ok();
+        assert!(sent, "rtpbin did not send PLI after packet loss");
     }
 }

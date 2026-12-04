@@ -930,4 +930,113 @@ mod tests {
         assert_eq!(got, b"ping");
         pipeline.set_state(gst::State::Null).unwrap();
     }
+
+    /// component 2 数据面: 每个 agent 两个 component, A 侧
+    /// appsrc → nicesink(2) 与 nicesrc(2) → appsink, B 侧
+    /// attach_recv_on(2) + send_on(2). 验证非 mux RTCP 的收发路径.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nice_component2_moves_rtcp_bytes() {
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+        {
+            tracing::warn!(
+                "nicesrc/nicesink not available (gst-plugins-bad missing), skipping test"
+            );
+            return;
+        }
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 2,
+        }) else {
+            return; // libnice 不可用
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 2,
+        }) else {
+            return;
+        };
+
+        // A 侧: appsrc(application/x-rtcp) → nicesink(2) 与
+        // nicesrc(2) → appsink. 同号 component 的 sink+src 共存是生产形态.
+        let pipeline = gst::Pipeline::new();
+        let asrc = gst_app::AppSrc::builder()
+            .caps(&gst::Caps::builder("application/x-rtcp").build())
+            .build();
+        let nicesink = make_nice_sink(AgentPtr(a.raw_agent()), 2).unwrap();
+        let nicesrc = make_nice_element("nicesrc", AgentPtr(a.raw_agent()), 2).unwrap();
+        let asink = gst_app::AppSink::builder().sync(false).build();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+        asink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink_el| {
+                    let sample = sink_el.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    let _ = tx.try_send(map.as_slice().to_vec());
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        let asrc_el = asrc.clone().upcast::<gst::Element>();
+        let asink_el = asink.upcast();
+        pipeline
+            .add_many([&asrc_el, &nicesink, &nicesrc, &asink_el])
+            .unwrap();
+        gst::Element::link_many([&asrc_el, &nicesink]).unwrap();
+        gst::Element::link_many([&nicesrc, &asink_el]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        // B 侧: component 2 裸收, 用于验证 A 的 nicesink(2).
+        let (btx, mut brx) = mpsc::channel::<Vec<u8>>(8);
+        b.attach_recv_on(2, move |data| {
+            let _ = btx.try_send(data.to_vec());
+        })
+        .await
+        .unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        // IceState 是 agent 级, 不能保证 component 2 已选中; 等 selected_pair(2).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if a.selected_pair(2).await.is_some() && b.selected_pair(2).await.is_some() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("component 2 not selected");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("ice_media component2: both agents selected component 2");
+
+        // B → A: 走 component 2, A 的 nicesrc(2) → appsink.
+        b.send_on(2, b"rtcp-ping").await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("nicesrc(2) receive timeout")
+            .expect("channel closed");
+        assert_eq!(got, b"rtcp-ping");
+
+        // A → B: 走 nicesink(2), B 的 attach_recv_on(2).
+        asrc.push_buffer(gst::Buffer::from_slice(b"rtcp-pong"))
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), brx.recv())
+            .await
+            .expect("nicesink(2) send timeout")
+            .expect("channel closed");
+        assert_eq!(got, b"rtcp-pong");
+        println!("ice_media component2: nicesink(2)/nicesrc(2) both delivered");
+
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
 }

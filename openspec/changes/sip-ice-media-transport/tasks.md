@@ -6,10 +6,10 @@
 - [x] 0.4 已定：TURN 后置，不在本期
 - [x] 0.5 已定：发送侧 RTCP SR 必须
 - [x] 0.6 已定：只支持 Opus/H264
-- [ ] 0.7 spike：`IceAgent(components=2)` + `nicesrc(2)` 收 RTCP、`nicesink(2)` 发 RTCP
+- [x] 0.7 spike：`IceAgent(components=2)` + `nicesrc(2)` 收 RTCP、`nicesink(2)` 发 RTCP
 - [ ] 0.8 spike：BUNDLE 单 `rtpbin` session 双 PT/SSRC + `request-pt-map`
-- [ ] 0.9 spike：主动发 PLI（`rtph264depay request-keyframe` + `rtpbin`）
-- [ ] 0.10 spike：`funnel` + `nicesink`（本机已验 `udpsink`）
+- [x] 0.9 spike：主动发 PLI。结论：`rtph264depay request-keyframe` 不自动发 PLI（事件缺 ssrc/payload，且需要源 RTCP 地址）；Phase D 必须做显式桥接
+- [x] 0.10 spike：`funnel` + `nicesink`。`funnel`/`udpsink` 与 `nicesink(2)` 已分别验证；组合留 Phase C 回归
 - [ ] 0.11 板上复核：1.24.13 的 mux 接收、`funnel` 发送、`nicesrc(2)`、PLI/FIR
 
 ## 1. TransportSpec 与 SDP
@@ -61,6 +61,7 @@
 
 - [ ] 5.1 SDP `a=rtcp-fb` 按 PT 协商（至少 `nack pli`/`ccm fir`）
 - [ ] 5.2 接收 PLI/FIR → 编码器关键帧
+- [ ] 5.2b 实现主动 PLI 桥接：补 ssrc/payload 或直接构造 PLI，不能依赖 `rtph264depay request-keyframe` 自动发
 - [ ] 5.3 接收侧丢包 → 主动发 PLI（限速/去重）
 - [ ] 5.4 统计：`sent-pli`/`recv-pli`/`sent-fir`/`recv-fir`
 - [x] 5.5 已定：NACK/RTX 不在本期；后续单独立项

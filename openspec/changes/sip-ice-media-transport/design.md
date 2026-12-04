@@ -106,7 +106,34 @@ x264enc: Output keyframe
 
 说明 `rtpsession` 会把 PLI/FIR 转成上游 `GstForceKeyUnit`。发送和接收分属两个 pipeline 时，这个事件没有去处。
 
-#### 5. 参考实现
+#### 5. component 2 数据面
+
+`ipcam-gst` 新增测试 `ice_media::tests::nice_component2_moves_rtcp_bytes`：
+两个 `IceAgent(components=2)` 环回，A 侧 `appsrc(application/x-rtcp) →
+nicesink(2)` 与 `nicesrc(2) → appsink`，B 侧 `attach_recv_on(2)` /
+`send_on(2)`；两个方向都收到 `rtcp-ping`/`rtcp-pong`，且两侧
+`selected_pair(2)` 都非空。说明 component 2 的 `nicesink`/`nicesrc`
+可以直接承载 RTCP，不需要额外拆分。
+
+#### 6. 主动发 PLI 不是自动的（0.9 spike 结论）
+
+`rtpjitterbuffer do-lost` 会发 `GstRTPPacketLost`，`rtph264depay request-keyframe`
+会向上游发 `GstForceKeyUnit`，但该事件**不带 `ssrc`/`payload`**。
+`rtpsession` 的 `request_remote_key_unit` 必须从事件结构里读到这两个字段才会
+调用 `rtp_session_request_key_unit`；否则事件只是继续往上游走。
+
+实测：在 depay sink pad 探针里补 `ssrc`/`payload`，再推到
+`rtpsession.recv_rtp_src` 的 peer，事件到达了 `recv_rtp_src`，但
+1.28.6 仍未观察到 PLI（还需要源 RTCP 地址/发送状态）。
+结论：**不能依赖 `rtph264depay request-keyframe` 自动发 PLI**。Phase D
+必须实现显式桥接：
+
+- 从最近 RTP buffer/会话拿到 media SSRC + PT；
+- 要么补字段后走 `rtpsession` 的 PLI 路径，要么直接构造 RTCP PLI 从发送
+  transport 发出；
+- 必须用“对端已经发过 RTCP”的用例验证（否则源可能没有 RTCP 地址）。
+
+#### 7. 参考实现
 
 - `rtpbin` 文档明确：多个 RTP session 用 RTCP SR 做同步。
 - `webrtcbin` 内部也是 `rtpbin` + `rtprtxsend/rtprtxreceive` + PLI/FIR/NACK，是架构参考；不能直接复用，因为它外层是 DTLS/SRTP。

@@ -709,13 +709,21 @@ impl IceAgent {
     /// 无 ICE 数据面专用错误变体, 发送失败借用 [`IceError::RemoteRejected`]
     /// 表示 (契约枚举的历史遗留, 与 cfg(test) 时期一致)。
     pub async fn send(&self, data: &[u8]) -> Result<(), IceError> {
+        self.send_on(1, data).await
+    }
+
+    /// 经指定 component 发原始字节 (connected 之后).
+    ///
+    /// 非 mux 的 RTCP 走 component 2 时使用; mux 仍走 component 1.
+    /// 发送失败借用 [`IceError::RemoteRejected`] 表示.
+    pub async fn send_on(&self, component: u32, data: &[u8]) -> Result<(), IceError> {
         // invoke 要求 'static, 复制一份带进 glib 线程.
         let buf: Vec<u8> = data.to_vec();
         let len = u32::try_from(buf.len()).map_err(|_| IceError::RemoteRejected)?;
         let sent = self
             .invoke(move |agent, stream| {
                 // SAFETY: ctx 线程; buf 存活至闭包返回, 长度已截到 u32.
-                unsafe { sys::nice_agent_send(agent, stream, 1, len, buf.as_ptr().cast()) }
+                unsafe { sys::nice_agent_send(agent, stream, component, len, buf.as_ptr().cast()) }
             })
             .await?;
         if sent < 0 {
@@ -737,6 +745,17 @@ impl IceAgent {
     where
         F: Fn(&[u8]) + Send + 'static,
     {
+        self.attach_recv_on(1, f).await
+    }
+
+    /// 在指定 component 挂数据接收回调.
+    ///
+    /// 与 [`IceAgent::attach_recv`] 相同的泄漏/线程纪律; 用于 component 2
+    /// 的 RTCP 测试或非 mux 数据面. 生产接收优先用 nicesrc, 不要反复调用.
+    pub async fn attach_recv_on<F>(&self, component: u32, f: F) -> Result<(), IceError>
+    where
+        F: Fn(&[u8]) + Send + 'static,
+    {
         let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(64);
         std::thread::spawn(move || {
             while let Some(d) = data_rx.blocking_recv() {
@@ -755,7 +774,7 @@ impl IceAgent {
                     sys::nice_agent_attach_recv(
                         agent,
                         stream,
-                        1,
+                        component,
                         ctx_ptr.into_ptr(),
                         Some(recv_trampoline),
                         Box::into_raw(Box::new(data_tx)) as *mut c_void,
