@@ -10,7 +10,6 @@ import {
     DiscoveredEntry,
     ProfileEntry,
     AppToast,
-    ErrorBanner,
 } from "components.slint";
 import { OutgoingCallOverlay } from "components/outgoing_call.slint";
 import { IncomingCallOverlay } from "components/incoming_call.slint";
@@ -27,7 +26,6 @@ import { InCallPage } from "in_call_page.slint";
 export component MainWindow inherits Window {
     in property <int> phase: 0;
     in property <string> peer: "";
-    in-out property <string> error-text: "";
     in property <image> video-frame;
     // 主页状态 (Rust 侧驱动)
     in property <bool> sip-registered: false;
@@ -162,7 +160,7 @@ export component MainWindow inherits Window {
     callback set-screen-brightness(float);
     callback set-sleep-timeout-index(int);
     // 后端通知管线入口 (app.rs Notice): 前端按 kind 解析文案 (i18n),
-    // level 决定呈现 (0 info / 1 warn → toast, 2 error → 顶部错误条),
+    // level 决定 toast 语义色 (0 info / 1 warn / 2 error), 全部走同一队列.
     // detail 可选 (空串 = 无), 用于系统错误原文或后端指定提示
     callback notify(level: int, kind: int, detail: string);
 
@@ -207,15 +205,6 @@ export component MainWindow inherits Window {
             fs.focus();
         }
     }
-    property <string> displayed-error <=> root.error-text;
-
-    error-timer := Timer {
-        interval: 2s;
-        running: root.displayed-error != "";
-        triggered => {
-            root.displayed-error = "";
-        }
-    }
 
     // 通知文案: kind 与 app.rs NoticeKind 一一对应 (0=Raw 1=RegisterFailed
     // 2=CallFailed 3=CameraSaved 4=CameraSaveFailed 5=CameraConnectFailed
@@ -252,26 +241,30 @@ export component MainWindow inherits Window {
         if (detail == "" && kind == 0) {
             return;
         }
-        if (level == 2) {
-            root.error-text = notice-msg(kind, detail);
-        } else {
-            root.show-toast(notice-msg(kind, detail));
-        }
+        // 所有级别统一走 toast; 红/黄/信息色由 AppToast 按 level 映射.
+        root.show-toast-level(notice-msg(kind, detail), level);
     }
 
     // 纯 UI 状态: 子页面与气泡提示, 不进 Rust 状态机
     // out: Rust 侧自动熄屏需要读当前页面 (监控页保持亮屏)
     out property <int> page: 0;
     property <string> toast: "";
+    property <int> toast-level: 0;
     // toast 队列: 当前有气泡在显示时新消息排队, 前一条消失后依次展示 (每条 1 秒)
     property <[string]> toast-queue: [];
-    function show-toast(t: string) {
+    property <[int]> toast-level-queue: [];
+    function show-toast-level(t: string, level: int) {
         if (root.toast == "") {
             root.toast = t;
+            root.toast-level = level;
         } else if (toast-queue.length < 5) {
             // 连点防爆: 积压超过 5 条直接丢弃
             toast-queue.push(t);
+            root.toast-level-queue.push(level);
         }
+    }
+    function show-toast(t: string) {
+        root.show-toast-level(t, 0);
     }
 
     toast-timer := Timer {
@@ -281,7 +274,9 @@ export component MainWindow inherits Window {
         triggered => {
             if (root.toast-queue.length > 0) {
                 root.toast = root.toast-queue[0];
+                root.toast-level = root.toast-level-queue[0];
                 root.toast-queue.remove(0);
+                root.toast-level-queue.remove(0);
             } else {
                 root.toast = "";
             }
@@ -499,19 +494,13 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ===== 错误条: 顶层浮层, 不参与主布局 =====
-    ErrorBanner {
-        y: 0;
-        width: 100%;
-        z: 2;
-        text: root.displayed-error;
-    }
-
-    // ===== toast 浮条: 顶层浮层, 不参与主布局 =====
+    // ===== toast 浮条: 顶层浮层, 不参与主布局; z 高于屏幕键盘 =====
     AppToast {
         width: 100%;
         height: 100%;
+        z: 3;
         text: root.toast;
+        level: root.toast-level;
         shown: root.toast != "";
     }
 

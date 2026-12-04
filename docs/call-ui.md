@@ -46,11 +46,11 @@ Terminated / Failed / Notify），不带展示逻辑。事件可能迟到（挂�
 
 ### 3. 通知管线：后端 → UI 的提示/警告（`Notice`）
 
-通话生命周期事件之外的消息（错误条、toast）统一走这里：
+通话生命周期事件之外的消息（toast）统一走这里：
 
 ```rust
 pub struct Notice {
-    pub level: NoticeLevel,       // Info/Warn → toast; Error → 顶部错误条
+    pub level: NoticeLevel,       // Info/Warn/Error → toast 语义色
     pub kind: NoticeKind,         // Raw/RegisterFailed/CallFailed: 结构化种类
     pub detail: Option<String>,   // 可选: 系统错误原文或后端指定提示, 原样附加不翻译
 }
@@ -58,7 +58,7 @@ pub struct Notice {
 
 关键设计：**`on_event` 返回 `Option<Notice>`，通知的唯一发源点在状态机**。
 bridge 拿到什么就 `invoke_notify` 什么，不做任何判断和拼接。这样
-"迟到的 Failed 不弹错误条"这类守卫是状态机里可单测的规则，而不是
+"迟到的 Failed 不弹 toast"这类守卫是状态机里可单测的规则，而不是
 散落在桥接层的特判（曾经的 bug：bridge 特判绕过状态机守卫，迟到的
 失败照样弹条）。
 
@@ -74,8 +74,8 @@ Notice::error(NoticeKind::CallFailed).with_detail(e)  // "呼叫失败: 486 Busy
 `with_detail` 把空串视为无（`Option` 记 `None`），bridge 转成 slint
 回调的空字符串；slint 侧 `notify(level, kind, detail)` 在 detail 为空时
 只显示本地化文案，不拼 `": "`。`Raw` 没有本地化文案，detail 即全文，
-两者都空则不弹。按 level 选呈现：Info/Warn → toast 气泡（队列逐条
-展示，Timer 自动消化），Error → 顶部错误条（计时自动消失）。
+两者都空则不弹。Info/Warn/Error 全部走 toast 气泡（队列逐条展示，
+Timer 自动消化），按级别显示信息/警告/错误语义色。
 
 新增一种通知只要：`NoticeKind` 加一个枚举值 → `notice-msg()` 加一行
 `@tr` → po 文件补两条翻译。状态机、bridge 都不用碰。
@@ -146,4 +146,4 @@ AppState::on_event → Notice(CameraConnectFailed) → toast
 - `crates/call-ui/src/wiring.rs` — UI 回调装配
 - `crates/call-ui/src/props.rs` — 状态 → slint 属性同步
 - `crates/call-ui/src/session/` — SIP worker（worker/incoming/outgoing/call_loop）
-- `crates/call-ui/ui/main.slint` — `notify` 回调、toast 队列、错误条
+- `crates/call-ui/ui/main.slint` — `notify` 回调、toast 队列

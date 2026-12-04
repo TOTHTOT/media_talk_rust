@@ -92,7 +92,7 @@ pub enum UiEvent {
     },
 }
 
-/// 通知级别: 决定呈现方式 (Info/Warn → toast 气泡, Error → 顶部错误条)
+/// 通知级别: 决定 toast 的语义色 (Info/Warn/Error 全部走 toast)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum NoticeLevel {
@@ -124,7 +124,7 @@ pub enum NoticeKind {
     BrightnessUnsupported = 8,
 }
 
-/// 后端 → UI 的通知 (toast/错误条统一走它): 分级 + 结构化 kind.
+/// 后端 → UI 的通知 (统一走 toast): 分级 + 结构化 kind.
 /// 前端按 kind 自己解析并显示, 后端不拼文案
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -244,7 +244,7 @@ impl AppState {
     /// 事件可能迟到 (比如挂断后才来 Confirmed): Incoming/Confirmed 与当前
     /// 阶段不匹配时忽略不迁移, 避免界面乱跳; Terminated/Failed 是终态事件,
     /// 无条件回 Idle 并清 peer, 但 Failed 仅在非 Idle 时才产生通知
-    /// (Idle 下属于迟到事件, 不弹错误条) — 通知的唯一发源点在这里,
+    /// (Idle 下属于迟到事件, 不弹 toast) — 通知的唯一发源点在这里,
     /// bridge 不再自行判断
     ///
     ///
@@ -497,7 +497,7 @@ mod tests {
             reason: "408 Timeout".into(),
         });
         assert_eq!(app.phase, Phase::Idle);
-        assert_eq!(notice, None, "Idle 下迟到的 Failed 不得弹错误条");
+        assert_eq!(notice, None, "Idle 下迟到的 Failed 不得弹 toast");
         assert_eq!(app.peer, "");
     }
 

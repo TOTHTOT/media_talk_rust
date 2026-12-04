@@ -5,7 +5,6 @@ import {
     ButtonIntent,
     ControlWidth,
     IconGlyph,
-    KitAlert,
     KitBadge,
     KitIcon,
     KitMetrics,
@@ -138,13 +137,19 @@ export component AppIcon inherits KitPressable {
 export component AppToast inherits Rectangle {
     in property <string> text;
     in property <bool> shown;
+    // 通知级别: 0=info 1=warn 2=error, 与 app.rs NoticeLevel 对齐.
+    in property <int> level: 0;
     property <KitTheme> theme: KitThemeContext.current;
     property <ToastEntry> entry: {
         token: 0,
         title: root.text,
         message: "",
         action-label: "",
-        severity: AlertSeverity.information,
+        severity: root.level == 2
+            ? AlertSeverity.error
+            : root.level == 1
+                ? AlertSeverity.warning
+                : AlertSeverity.information,
         dismissible: false,
         dismiss-label: "",
     };
@@ -166,18 +171,5 @@ export component AppToast inherits Rectangle {
             width: 100%;
             entry: root.entry;
         }
-    }
-}
-
-// 错误条: 顶部红色横条, text 非空即显示
-// 自动消失由调用方在 main.slint 用 Timer 清 text, 这里只负责渲染
-export component ErrorBanner inherits Rectangle {
-    in property <string> text;
-
-    if root.text != "": KitAlert {
-        y: 0;
-        width: 100%;
-        severity: AlertSeverity.error;
-        title: root.text;
     }
 }
