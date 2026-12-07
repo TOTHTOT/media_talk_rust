@@ -138,8 +138,13 @@ fn accept_with_answer(
     Ok(())
 }
 
-/// 尝试构造带 ICE 的 answer. offer 没有 ICE / 编码不匹配 / prepare 或
-/// 协商失败都返回 None, 由调用方回退普通 RTP (local 在函数内 drop 关 agent).
+/// 为带 ICE 的来电构造可用的 ICE answer; 任一步不满足就返回 None, 由调用方回退普通 RTP.
+///
+/// ICE 媒体链只支持 Opus 音频和 H264/H265 视频, 且必须有可用的远端候选.
+/// 这里先解析远端 SDP, 按 BUNDLE 语义决定是否需要视频 agent, 再准备本地
+/// agent 并生成 answer. 只有完整链路都成立才返回 Some, 避免 answer 已经
+/// 宣称 ICE、媒体却半途起不来的状态; 返回 None 时 LocalIce 在函数内 drop,
+/// 不会泄漏 agent.
 async fn try_ice_answer(
     ctx: &CallBase,
     offer: &OfferMedias,
@@ -186,6 +191,26 @@ fn select_incoming_ice_codecs(offer: &OfferMedias) -> Option<media::IceCodecs> {
     }
 }
 
+/// 为来电准备本端 ICE 候选和 agent; 失败时返回 None, 由调用方回退普通 RTP.
+///
+/// 从 offer 的每条 m-line 取 rtcp-mux/bundle 语义, 交给 `ice::prepare`
+/// 建 agent. 这样 mux 和非 mux 的 component 数、端口和 BUNDLE 复用规则
+/// 都来自对端 SDP, 而不是在调用点写死.
+///
+/// # Arguments
+///
+/// * `ctx`: 来电上下文 (本机 IP/STUN/媒体源)
+/// * `offer`: 解析后的对端 offer
+/// * `offer_text`: 原始 offer SDP, 用于 BUNDLE 判定
+/// * `want_video`: 本路是否需要视频 agent/blob
+///
+/// returns: Option<LocalIce> — 准备失败时 None
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 async fn prepare_incoming_ice(
     ctx: &CallBase,
     offer: &OfferMedias,
@@ -343,9 +368,25 @@ async fn plan_incoming_media(
     plan_plain_rtp(dialog, ctx, offer)
 }
 
-/// 普通 RTP: 被叫优先用配置端口, 被占 (同机另一个通话进程) 回退临时端口;
-/// 端口要写进 answer SDP, socket 从 accept 前绑好活到通话结束:
-/// udpsrc/udpsink 共享 (对称 RTP), 过媒体锚定服务器的互通前提.
+/// 普通 RTP 路径的接收计划: 先绑 socket, 再按 offer 生成 answer.
+///
+/// 被叫优先用配置端口, 被占 (同机另一个通话进程) 回退临时端口; 端口
+/// 必须写进 answer SDP, socket 从 accept 前绑好活到通话结束. udpsrc/udpsink
+/// 共享 socket 是对称 RTP 和媒体锚定服务器的互通前提.
+///
+/// # Arguments
+///
+/// * `dialog`: 当前 INVITE dialog, 绑定失败时用它回 503
+/// * `ctx`: 来电上下文 (本机 IP/端口/RTP socket)
+/// * `offer`: 解析后的对端 offer
+///
+/// returns: Result<IncomingMediaPlan> — 端口/socket/answer
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn plan_plain_rtp(
     dialog: &InviteDialog,
     ctx: &CallBase,

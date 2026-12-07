@@ -98,11 +98,24 @@ fn configure_video_encoder(codec: VideoCodec, enc: &gst::Element) {
     }
 }
 
-/// 视频源支路 (SIP/ICE 发送链共用的编码前段):
-/// queue → videoconvert → videoscale → capsfilter → H264/H265 encoder.
-/// videoscale + capsfilter 常驻, 编码前统一 I420 方像素;
-/// max_width 有值时限宽 (范围 caps, 保持宽高比). 尾部 (payloader/sink)
-/// 由各链路自拼: SIP 走 rtph26xpay → udpsink, ICE 走 rtph26xpay → nicesink.
+/// 视频源支路: queue → videoconvert → videoscale → capsfilter → 编码器.
+///
+/// 编码前统一 I420 方像素, 避免 4:2:2/非方像素导致对端硬解黑屏;
+/// max_width 有值时限宽 (范围 caps, 保持宽高比). 尾部 payloader/sink
+/// 由 SIP/ICE 各自拼, 所以这里只返回编码器之前的链.
+///
+/// # Arguments
+///
+/// * `codec`: 协商出的视频编码, 决定 H264/H265 编码器
+/// * `max_width`: 发送限宽, None = 不限
+///
+/// returns: Result<Vec<gst::Element>, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub(crate) fn video_source_branch(
     codec: VideoCodec,
     max_width: Option<u32>,
@@ -168,9 +181,26 @@ pub(crate) fn audio_source_branch() -> Result<Vec<gst::Element>, GstStreamError>
     ])
 }
 
-/// 视频发送链 (所有源共用): 裸流重编码, 参数集周期重发.
-/// videoscale + capsfilter 常驻, 编码前统一 I420 方像素;
-/// dest.max_width 有值时限宽 (范围 caps, 保持宽高比)
+/// 视频发送链: 裸流重编码 → payloader → udpsink.
+///
+/// H264 额外加 doorphone 的 slice-max-size (消除 FU-A 需求); H265 用
+/// h265parse + byte-stream 保证 VPS/SPS/PPS 随 IDR 发送.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `raw_pad`: 解码源输出的裸流 pad
+/// * `dest`: 对端地址/PT/编码/限宽
+/// * `socket`: 可选共享 UDP socket
+/// * `stats`: 发包统计
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub(super) fn link_video_send_chain(
     pipeline: &gst::Pipeline,
     raw_pad: &gst::Pad,
@@ -205,7 +235,26 @@ pub(super) fn link_video_send_chain(
     add_link_and_plug(pipeline, raw_pad, &refs, "video")
 }
 
-/// 音频发送链 (所有源共用): 裸流重采样成 answer 协商出的 G.711 (8kHz 单声道)
+/// 音频发送链: 裸流重采样成 answer 协商出的 G.711 (8 kHz 单声道).
+///
+/// 编码器/payloader 按 PCMA/PCMU 选, 不依赖源采样率; 发送 PT 必须用
+/// answer 里的值, 否则 RTP 头标签和内容不一致.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `raw_pad`: 解码源输出的裸流 pad
+/// * `dest`: 对端地址/PT/编码
+/// * `socket`: 可选共享 UDP socket
+/// * `stats`: 发包统计
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub(super) fn link_audio_send_chain(
     pipeline: &gst::Pipeline,
     raw_pad: &gst::Pad,

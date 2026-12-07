@@ -317,10 +317,27 @@ pub struct PeerMedia {
     pub addr: SocketAddr,
     pub payload_type: u8,
     pub codec: String,
+    /// answer 选中编码的 a=rtpmap 时钟 (Hz). 0 = SDP 没写/无法解析.
+    pub clock_rate: i32,
     /// answer 选中编码的 a=fmtp 参数 (不含 pt 前缀). H264 的
     /// profile-level-id 在这, 发送端可用它推对端解码上限
     pub fmtp: Option<String>,
     pub transport: TransportSpec,
+}
+
+impl PeerMedia {
+    /// 把 answer `a=rtpmap` 解析出的 clock-rate 转成无符号值.
+    ///
+    /// 对端可能省略 rtpmap 或写出非法值, 解析后落在 0; 这种情况返回调用方
+    /// 给出的编码默认时钟, 让媒体链仍能按标准时钟工作, 而不是把 0 传进
+    /// rtpbin 导致 PTS 计算失败.
+    pub fn clock_rate_or(&self, fallback: u32) -> u32 {
+        if self.clock_rate > 0 {
+            self.clock_rate as u32
+        } else {
+            fallback
+        }
+    }
 }
 
 /// offer 里声明的一个候选编码 (pt + 编码名 + 时钟 + 参数 + fmtp).
@@ -674,6 +691,7 @@ fn peer_from_media(sdp: &SessionDescription, media: &MediaDescription) -> Result
         addr: SocketAddr::new(media_ip(sdp.connection.as_ref(), media)?, media.media.port),
         payload_type: first.payload_type,
         codec: first.codec,
+        clock_rate: first.clock_rate,
         fmtp: first.fmtp,
         transport: transport_from_media(&sdp.attributes, media),
     })
@@ -887,6 +905,7 @@ mod tests {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 17)), 18000),
                 payload_type: 8,
                 codec: "PCMA".into(),
+                clock_rate: 8_000,
                 fmtp: None,
                 transport: Default::default(),
             }

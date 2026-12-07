@@ -174,8 +174,24 @@ fn build_record_mux(
     Ok(Some(mux))
 }
 
-/// 建 rtpbin 并接好 request-pt-map. 收端只需要 PT→caps 映射: rtpbin
-/// 用 clock-rate 把 RTP 时间戳换算成 PTS, 缺了视频 90000 会算错.
+/// 建 rtpbin 并接好 request-pt-map.
+///
+/// 收端只需要 PT→caps 映射: rtpbin 用 clock-rate 把 RTP 时间戳换算成
+/// PTS, 缺了视频 90000 会算错. `ntp-sync`/`latency` 也在这里设置,
+/// 保证音视频共享同一套 SR 同步参数.
+///
+/// # Arguments
+///
+/// * `cfg`: 接收器配置 (codec/PT/端口)
+/// * `sip`: SIP rtpbin 选项 (mux/ntp/latency/bundle)
+///
+/// returns: Result<gst::Element, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_rtpbin(cfg: &RtpRecvConfig, sip: &SipRecvConfig) -> Result<gst::Element, GstStreamError> {
     let rtpbin = make("rtpbin")?;
     rtpbin.set_property("ntp-sync", sip.ntp_sync);
@@ -239,6 +255,27 @@ fn rtp_caps(
 /// 和 rtpbin 动态 pad 的 (session, pt) → depay 路由.
 type RtpBinRoutes = Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>;
 
+/// 按配置建立视频/音频接收轨, 返回各 udpsrc 的 src pad 和 rtpbin 路由.
+///
+/// 普通录像/监控路径 (sip=None) 直连 depay; SIP 路径先建 rtpbin head,
+/// 把动态 recv pad 的 (session, PT) 映射到 depay, 让 jitterbuffer/SR 参与
+/// 时间戳计算. 返回的 src_pad 用于 stop() 时注入 EOS.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `mux`: 可选录像 mux
+/// * `cfg`: 接收器配置
+/// * `stats`: 收包统计
+/// * `rtpbin`: SIP 路径的共享 rtpbin
+///
+/// returns: Result<(Vec<gst::Pad>, RtpBinRoutes), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_media_tracks(
     pipeline: &gst::Pipeline,
     mux: Option<&gst::Element>,
@@ -580,6 +617,27 @@ struct VideoHead {
     direct: bool,
 }
 
+/// 旧直连路径的视频头: udpsrc → depay → parse → byte-stream capsfilter.
+///
+/// 用固定 PT/codec 的 caps 绑定 udpsrc, 不做 jitterbuffer; 录像/监控等
+/// 不需要 RTCP 同步的路径走这里. 统计 probe 挂在 udpsrc src pad,
+/// 避免 depay 合包导致计数偏小.
+///
+/// # Arguments
+///
+/// * `socket`: 可选共享 UDP socket
+/// * `port`: 本端监听端口 (无共享 socket 时使用)
+/// * `pt`: 协商出的视频 PT
+/// * `names`: codec 对应的 depay/parse/decode 元素名
+/// * `stats`: 收包统计
+///
+/// returns: Result<VideoHead, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_video_head(
     socket: Option<&crate::SharedUdpSocket>,
     port: u16,
@@ -634,6 +692,29 @@ fn build_video_head(
 
 /// rtpbin 接收路径的视频头: udpsrc → recv_rtp_sink_<session>, depay 等
 /// 由 rtpbin 动态 src pad 驱动 (link_video_* 只连 depay 之后).
+/// rtpbin 接收路径的视频头: udpsrc → recv_rtp_sink_<session>.
+///
+/// depay/parse 等后续元素由 rtpbin 动态 src pad 驱动, 这里只负责建立
+/// RTP 源和 RTCP 输入. 与旧路径不同, PT 不写死在 udpsrc caps 里,
+/// 由 rtpbin 的 request-pt-map 按协商结果解析.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `rtpbin`: 共享 rtpbin 元素
+/// * `cfg`: 接收器配置
+/// * `sip`: SIP rtpbin 选项
+/// * `session`: 视频 rtpbin session 编号
+/// * `names`: codec 对应的 depay/parse/decode 元素名
+/// * `stats`: 收包统计
+///
+/// returns: Result<VideoHead, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_rtpbin_video_head(
     pipeline: &gst::Pipeline,
     rtpbin: &gst::Element,
@@ -983,6 +1064,26 @@ struct AudioHead {
     direct: bool,
 }
 
+/// 旧直连路径的音频头: udpsrc → depay → decode.
+///
+/// G.711 的 PT 是静态的 (PCMU=0/PCMA=8), 所以 caps 可以直接从 codec
+/// 推导; 录像/监控等不需要 RTCP 同步的路径走这里.
+///
+/// # Arguments
+///
+/// * `socket`: 可选共享 UDP socket
+/// * `port`: 本端监听端口 (无共享 socket 时使用)
+/// * `codec`: 协商出的音频编码
+/// * `names`: codec 对应的 depay/decode 元素名
+/// * `stats`: 收包统计
+///
+/// returns: Result<AudioHead, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_audio_head(
     socket: Option<&crate::SharedUdpSocket>,
     port: u16,
@@ -1024,6 +1125,27 @@ fn build_audio_head(
 }
 
 /// rtpbin 接收路径的音频头, 结构同视频: udpsrc → recv_rtp_sink_<session>.
+/// rtpbin 接收路径的音频头: udpsrc → recv_rtp_sink_<session>.
+///
+/// 与视频头相同, depay/decode 由动态 pad 驱动; 音频 session 固定为 0.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `rtpbin`: 共享 rtpbin 元素
+/// * `cfg`: 接收器配置
+/// * `sip`: SIP rtpbin 选项
+/// * `session`: 音频 rtpbin session 编号
+/// * `names`: codec 对应的 depay/decode 元素名
+/// * `stats`: 收包统计
+///
+/// returns: Result<AudioHead, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_rtpbin_audio_head(
     pipeline: &gst::Pipeline,
     rtpbin: &gst::Element,
@@ -1858,7 +1980,7 @@ mod tests {
             .expect("rtpbin session exists");
         let session_src = session.static_pad("recv_rtp_src").unwrap();
         let session_peer = session_src.peer().expect("rtpsession downstream peer");
-        eprintln!(
+        tracing::info!(
             "bridge: session_src={} peer={} linked={}",
             session_src.name(),
             session_peer.name(),
@@ -1866,7 +1988,7 @@ mod tests {
         );
         session_src.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_pad, info| {
             if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
-                eprintln!(
+                tracing::info!(
                     "bridge: session_src sees {:?} {:?}",
                     event.type_(),
                     event.structure().map(|s| s.name().to_string())
@@ -1888,12 +2010,12 @@ mod tests {
             if structure.name() != "GstForceKeyUnit" || structure.has_field("ssrc") {
                 return gst::PadProbeReturn::Ok;
             }
-            eprintln!("bridge: got GstForceKeyUnit, adding ssrc/payload");
+            tracing::info!("bridge: got GstForceKeyUnit, adding ssrc/payload");
             let mut structure = structure.to_owned();
             structure.set("ssrc", 0x1234_5678u32);
             structure.set("payload", 96u32);
             let pushed = session_peer.push_event(gst::event::CustomUpstream::new(structure));
-            eprintln!("bridge: pushed augmented event to session peer: {pushed}");
+            tracing::info!("bridge: pushed augmented event to session peer: {pushed}");
             gst::PadProbeReturn::Handled
         });
 

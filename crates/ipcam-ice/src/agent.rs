@@ -629,6 +629,14 @@ impl IceAgent {
     /// # Arguments
     ///
     /// * `timeout`: 最长等待时间
+    ///
+    /// returns: Result<(), IceError>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub async fn wait_connected(&self, timeout: Duration) -> Result<(), IceError> {
         let deadline = tokio::time::Instant::now() + timeout;
         if self.components <= 1 {
@@ -755,6 +763,19 @@ impl IceAgent {
     ///
     /// 非 mux 的 RTCP 走 component 2 时使用; mux 仍走 component 1.
     /// 发送失败借用 [`IceError::RemoteRejected`] 表示.
+    ///
+    /// # Arguments
+    ///
+    /// * `component`: 目标 component, 1 = RTP, 2 = RTCP
+    /// * `data`: 要发送的原始字节
+    ///
+    /// returns: Result<(), IceError>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub async fn send_on(&self, component: u32, data: &[u8]) -> Result<(), IceError> {
         // invoke 要求 'static, 复制一份带进 glib 线程.
         let buf: Vec<u8> = data.to_vec();
@@ -791,6 +812,19 @@ impl IceAgent {
     ///
     /// 与 [`IceAgent::attach_recv`] 相同的泄漏/线程纪律; 用于 component 2
     /// 的 RTCP 测试或非 mux 数据面. 生产接收优先用 nicesrc, 不要反复调用.
+    ///
+    /// # Arguments
+    ///
+    /// * `component`: 目标 component, 1 = RTP, 2 = RTCP
+    /// * `f`: 收到字节时在独立线程调用的回调
+    ///
+    /// returns: Result<(), IceError>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub async fn attach_recv_on<F>(&self, component: u32, f: F) -> Result<(), IceError>
     where
         F: Fn(&[u8]) + Send + 'static,
@@ -909,6 +943,7 @@ mod tests {
 
     /// 环回主体: component 数走参数 (标准媒体路径固定 1).
     async fn loopback_with_components(components: u32) {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let Ok(a) = IceAgent::new(IceConfig {
             stun: None,
             controlling: true,
@@ -944,7 +979,7 @@ mod tests {
 
         wait_connected(&a).await;
         wait_connected(&b).await;
-        println!("loopback: both agents reached Connected state");
+        tracing::info!("loopback: both agents reached Connected state");
 
         // 数据面: A→B 经 nice_agent_send + attach_recv 验证
         a.send(b"ping").await.unwrap();
@@ -953,7 +988,7 @@ mod tests {
             .expect("recv timeout")
             .expect("channel closed");
         assert_eq!(got, b"ping");
-        println!(
+        tracing::info!(
             "loopback: payload received: {:?}",
             String::from_utf8_lossy(&got)
         );
@@ -981,13 +1016,13 @@ mod tests {
             SelectedKind::Host,
             "B 侧远端候选应为 host"
         );
-        println!("loopback: selected a={pair_a:?} b={pair_b:?}");
+        tracing::info!("loopback: selected a={pair_a:?} b={pair_b:?}");
 
         // 收尾回归: 裸 drop (quit + join + 双 unref) 不得挂起/崩溃 ——
         // close() 只是 drop(self) 的显式写法, 行为由这里直接覆盖.
         drop(a);
         drop(b);
-        println!("loopback: both agents closed");
+        tracing::info!("loopback: both agents closed");
     }
 
     async fn wait_connected(agent: &IceAgent) {

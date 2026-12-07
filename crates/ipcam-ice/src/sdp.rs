@@ -28,6 +28,7 @@ pub enum SdpError {
 }
 
 /// 解析后的对端媒体 ICE 信息. 至少一路存在 (解析时校验).
+#[derive(Debug)]
 pub struct RemoteMedia {
     pub video: Option<IceBlob>,
     pub audio: Option<IceBlob>,
@@ -182,6 +183,20 @@ pub fn media_endpoint(blob: &IceBlob, ip: std::net::IpAddr) -> Option<std::net::
 
 /// 与 [`media_endpoint`] 相同, 但按 component 取端口:
 /// RTP=1, RTCP=2. 非 mux 的 answer `a=rtcp` 用 component 2.
+///
+/// # Arguments
+///
+/// * `blob`: 本端 ICE blob (libnice 生成的 SDP 文本)
+/// * `ip`: 要匹配的本机网卡地址
+/// * `component`: 目标 component, 1 = RTP, 2 = RTCP
+///
+/// returns: Option<SocketAddr> — 该 component 的首个 UDP host 候选, 没有则 None
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn media_endpoint_for_component(
     blob: &IceBlob,
     ip: std::net::IpAddr,

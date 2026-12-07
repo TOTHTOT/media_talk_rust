@@ -65,6 +65,19 @@ impl RecvSockets {
 ///
 /// 绑非 0 端口不带 SO_REUSEADDR, 端口被占会真实失败并回退; 不会出现
 /// 同机两进程共享同一端口、Windows 把单播包全投给先绑者的问题.
+///
+/// # Arguments
+///
+/// * `local`: 本机绑定的 IPv4 地址
+/// * `preferred`: 优先尝试的 RTP 端口对; None = 直接临时端口
+///
+/// returns: std::io::Result<(RtpPorts, RecvSockets)> — 实际 RTP 端口和共享 socket
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn bind_recv_sockets(
     local: Ipv4Addr,
     preferred: Option<RtpPorts>,

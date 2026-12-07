@@ -263,6 +263,8 @@ pub fn reinvite_answer(
 /// * `video`: 要收的视频编码, None 表示视频路不建
 /// * `sockets`: 对称 RTP 共享 socket, 启用的那几路 udpsrc 直接复用
 /// * `max_width`: tap 显示限宽, 0 表示不限 (透传成 None)
+/// * `audio_rtcp_mux`: 音频是否 RTCP mux
+/// * `video_rtcp_mux`: 视频是否 RTCP mux
 ///
 /// returns: Option<RtpReceiver> — 运行中的接收器句柄, stop 即拆管线
 ///
@@ -271,6 +273,7 @@ pub fn reinvite_answer(
 /// ```
 ///
 /// ```
+// reason: 音视频两路 × 端口/socket/mux/限宽, 参数拆结构体反而让调用点更长.
 #[allow(clippy::too_many_arguments)]
 fn start_receiver(
     tap: VideoFrameSink,
@@ -451,12 +454,13 @@ pub fn start_outgoing(
 ) -> Option<CallMedia> {
     // 收端编码: answer 收窄成什么就收什么, 不支持的那路不收
     let recv_audio = peers.audio.as_ref().and_then(|p| {
-        audio_pred(&p.codec)
-            .map(|codec| AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()))
+        audio_pred(&p.codec).map(|codec| {
+            AudioRtpCodec::new(p.payload_type, codec, p.clock_rate_or(codec.clock_rate()))
+        })
     });
     let recv_video = peers.video.as_ref().and_then(|p| {
         video_pred(&p.codec)
-            .map(|codec| VideoRtpCodec::new(p.payload_type, codec, 90_000))
+            .map(|codec| VideoRtpCodec::new(p.payload_type, codec, p.clock_rate_or(90_000)))
             .or_else(|| {
                 warn!(codec = %p.codec, "answer picked a video codec we cannot receive");
                 None

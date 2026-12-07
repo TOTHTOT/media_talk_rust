@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::AudioDest;
 use ipcam_sip::negotiate;
-use ipcam_sip::sdp::{OfferMedias, PeerMedia};
+use ipcam_sip::sdp::{OfferMedia, OfferMedias, PeerMedia};
 
 /// 视频发送目标: 对端收视频地址、编码/PT、限宽.
 /// 限宽 = min(本端配置, 对端 fmtp 声明的解码上限), 只收紧不放宽.
@@ -54,21 +54,39 @@ pub struct MediaPlan {
 pub(crate) fn plan_from_offer(offer: &OfferMedias, cfg_max_width: u32) -> MediaPlan {
     let (audio, video) = negotiate::picks(offer, audio_pred, video_pred);
     let recv = (
-        audio.map(|(pt, codec)| AudioRtpCodec::new(pt, codec, codec.clock_rate())),
-        video
-            .as_ref()
-            .map(|(pt, codec, _)| VideoRtpCodec::new(*pt, *codec, 90_000)),
+        audio.map(|(pt, codec)| {
+            AudioRtpCodec::new(
+                pt,
+                codec,
+                offer_clock_rate(offer.audio.as_ref(), pt, codec.clock_rate()),
+            )
+        }),
+        video.as_ref().map(|(pt, codec, _)| {
+            VideoRtpCodec::new(
+                *pt,
+                *codec,
+                offer_clock_rate(offer.video.as_ref(), *pt, 90_000),
+            )
+        }),
     );
     let send_audio = audio.and_then(|(pt, codec)| {
         offer.audio.as_ref().map(|a| AudioDest {
             addr: SocketAddr::new(a.addr, a.port),
-            codec: AudioRtpCodec::new(pt, codec, codec.clock_rate()),
+            codec: AudioRtpCodec::new(
+                pt,
+                codec,
+                offer_clock_rate(offer.audio.as_ref(), pt, codec.clock_rate()),
+            ),
         })
     });
     let send_video = video.and_then(|(pt, codec, fmtp)| {
         offer.video.as_ref().map(|v| VideoDest {
             addr: SocketAddr::new(v.addr, v.port),
-            codec: VideoRtpCodec::new(pt, codec, 90_000),
+            codec: VideoRtpCodec::new(
+                pt,
+                codec,
+                offer_clock_rate(offer.video.as_ref(), pt, 90_000),
+            ),
             max_width: ipcam_sip::sdp::clamp_max_width(
                 (cfg_max_width > 0).then_some(cfg_max_width),
                 fmtp.as_deref(),
@@ -80,6 +98,14 @@ pub(crate) fn plan_from_offer(offer: &OfferMedias, cfg_max_width: u32) -> MediaP
         send_audio,
         send_video,
     }
+}
+
+/// 从 offer 的 rtpmap 读取指定 PT 的 clock-rate; 缺失/非法时用 codec 默认值.
+fn offer_clock_rate(media: Option<&OfferMedia>, pt: u8, fallback: u32) -> u32 {
+    media
+        .and_then(|media| media.codecs.iter().find(|codec| codec.payload_type == pt))
+        .and_then(|codec| (codec.clock_rate > 0).then_some(codec.clock_rate as u32))
+        .unwrap_or(fallback)
 }
 
 /// 可收发音频谓词 (复用 ipcam-gst 发送白名单 G.711): session 协商与
@@ -104,7 +130,11 @@ pub(crate) fn video_pred(name: &str) -> Option<VideoCodec> {
 pub(crate) fn peer_audio_send_params(peer: &PeerMedia) -> Option<AudioDest> {
     ipcam_gst::sendable_audio_codec(&peer.codec).map(|codec| AudioDest {
         addr: peer.addr,
-        codec: AudioRtpCodec::new(peer.payload_type, codec, codec.clock_rate()),
+        codec: AudioRtpCodec::new(
+            peer.payload_type,
+            codec,
+            peer.clock_rate_or(codec.clock_rate()),
+        ),
     })
 }
 
@@ -130,7 +160,7 @@ pub(crate) fn peer_video_send_params(peer: &PeerMedia, cfg_max_width: u32) -> Op
         VideoCodec::Unknown => None,
         _ => Some(VideoDest {
             addr: peer.addr,
-            codec: VideoRtpCodec::new(peer.payload_type, codec, 90_000),
+            codec: VideoRtpCodec::new(peer.payload_type, codec, peer.clock_rate_or(90_000)),
             max_width: ipcam_sip::sdp::clamp_max_width(
                 (cfg_max_width > 0).then_some(cfg_max_width),
                 peer.fmtp.as_deref(),
@@ -155,7 +185,11 @@ mod tests {
                 .map(|(pt, name)| OfferCodec {
                     payload_type: *pt,
                     codec: (*name).to_string(),
-                    clock_rate: 8000,
+                    clock_rate: match name.to_ascii_lowercase().as_str() {
+                        "opus" => 48_000,
+                        "h264" | "h265" => 90_000,
+                        _ => 8_000,
+                    },
                     encoding_params: None,
                     fmtp: None,
                 })

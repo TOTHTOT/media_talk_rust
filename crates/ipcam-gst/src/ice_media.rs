@@ -316,8 +316,22 @@ pub fn start_ice_media(cfg: &IceMediaConfig<'_>) -> Result<IceMediaHandle, GstSt
     Ok(IceMediaHandle { pipeline, bytes })
 }
 
-/// rtpbin 的 PT→caps 映射: Opus 48k/2, H264/H265 90k. 缺 clock-rate 时
-/// jitterbuffer 无法把 RTP 时间戳换算成 PTS.
+/// 建 ICE 媒体用的 rtpbin, 并安装 PT→caps 映射.
+///
+/// rtpbin 需要 clock-rate 才能把 RTP 时间戳换算成 PTS; 这里按协商结果
+/// 为 Opus 48k/2, H264/H265 90k 注册映射, 避免媒体层写死 96/111.
+///
+/// # Arguments
+///
+/// * `cfg`: ICE 媒体配置, 提供 codec/PT/bundle 语义
+///
+/// returns: Result<gst::Element, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_rtpbin(cfg: &IceMediaConfig<'_>) -> Result<gst::Element, GstStreamError> {
     let rtpbin = make("rtpbin")?;
     rtpbin.set_property("ntp-sync", true);
@@ -378,8 +392,28 @@ fn rtp_caps(
 }
 
 /// 一路媒体的接收输入: nicesrc(1) → recv_rtp_sink; RTCP 按 mux 走同
-/// component 的混流, 或 component 2 → recv_rtcp_sink. 非 mux 的 RTCP
-/// 接收同时驱动 component 2 的 conncheck, 发送侧才能选中路径.
+/// component 的混流, 或 component 2 → recv_rtcp_sink.
+///
+/// 非 mux 的 RTCP 接收同时驱动 component 2 的 conncheck, 发送侧才能选中
+/// 路径; mux 时额外挂一个空 RTCP 源, 让 rtpbin 建立 sync_src/NTP 路径.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `rtpbin`: 共享 rtpbin 元素
+/// * `agent`: 该路媒体的 ICE agent
+/// * `session`: rtpbin session 编号
+/// * `rtcp_mux`: 对端是否 RTCP mux
+/// * `bytes`: 收包字节计数器
+/// * `what`: 日志标签 (audio/video/bundle)
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_receive_input(
     pipeline: &gst::Pipeline,
     rtpbin: &gst::Element,
@@ -443,8 +477,30 @@ struct SendChannel {
     funnel: gst::Element,
 }
 
-/// 一路媒体的发送输出: rtpbin send session + 通用 funnel. mux 时
-/// RTP/RTCP 都进 component 1; 非 mux 时 RTCP 单独走 nicesink(2).
+/// 一路媒体的发送输出: rtpbin send session + 通用 funnel.
+///
+/// mux 时 RTP/RTCP 都进 component 1; 非 mux 时 RTCP 单独走 nicesink(2).
+/// BUNDLE 时先建 rtpfunnel 合多路 RTP, 再进同一个 send_rtp_sink_0.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `rtpbin`: 共享 rtpbin 元素
+/// * `session`: rtpbin send session 编号
+/// * `agent`: 该路媒体的 ICE agent
+/// * `rtcp_mux`: 对端是否 RTCP mux
+/// * `bundle`: true = 多路 RTP 先经 rtpfunnel 合流
+/// * `bytes`: 发送字节计数器
+/// * `what`: 日志标签 (audio/video/bundle)
+///
+/// returns: Result<SendChannel, GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
+// reason: rtpbin/funnel/nicesink/计数器本来就是同一条链的装配参数.
 #[allow(clippy::too_many_arguments)]
 fn build_send_channel(
     pipeline: &gst::Pipeline,
@@ -522,6 +578,25 @@ fn connect_rtpbin_pads(
     }
 }
 
+/// 把 rtpbin 的动态 pad 接到对应的接收 depay 或发送 funnel.
+///
+/// 接收 pad 名是 `recv_rtp_src_<session>_<ssrc>_<pt>`, 按 session+PT 选
+/// depay; 发送 pad 是 `send_rtp_src_<session>`, 接到该 session 的 funnel.
+/// 动态 pad 可能在 connect 之前出现, 所以调用方还要补扫现有 pad.
+///
+/// # Arguments
+///
+/// * `pad`: rtpbin 新增或已存在的动态 pad
+/// * `recv_routes`: (session, PT) → 接收 depay 路由
+/// * `send_channels`: session → 发送 funnel 路由
+///
+/// returns: ()
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn route_rtpbin_pad(
     pad: &gst::Pad,
     recv_routes: &parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>,
@@ -606,6 +681,23 @@ impl IceAgents {
     }
 }
 
+/// 校验 ICE 媒体配置和 agent 是否足够启动管线.
+///
+/// 只在实际需要的媒体路上要求 agent/codec; BUNDLE 时音视频共用一个
+/// agent, 所以只要求至少一个 agent, 避免调用方为了形式再建一个无用 agent.
+///
+/// # Arguments
+///
+/// * `cfg`: ICE 媒体配置
+/// * `agents`: 从配置提取的 agent 裸指针
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn validate_ice_config(cfg: &IceMediaConfig<'_>, agents: IceAgents) -> Result<(), GstStreamError> {
     if !video_wanted(cfg) && !audio_wanted(cfg) {
         return Err(GstStreamError::InvalidConfig(
@@ -763,6 +855,24 @@ fn weak_pipeline(pipeline: &gst::Pipeline) -> gst::glib::WeakRef<gst::Pipeline> 
     weak
 }
 
+/// 按配置把视频源接入编码/payloader, 再送 rtpbin send session.
+///
+/// 源可能是文件/RTSP/相机, 裸流 pad 在运行时才出现; 这里只注册 pad-added
+/// 回调, 真正的链在 link_video_send 里按协商 codec 选择 H264/H265 编码器.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `cfg`: ICE 媒体配置
+/// * `send_channels`: session → 发送 funnel 路由
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_video_send_branch(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
@@ -814,6 +924,24 @@ fn build_video_send_branch(
     Ok(())
 }
 
+/// 按配置把音频源接入 Opus 编码/payloader, 再送 rtpbin send session.
+///
+/// 音频源支持 Mic/File/RTSP; 裸流 pad 动态出现, 这里注册 pad-added 回调,
+/// 由 link_audio_send 锁 48 kHz/stereo 后编码.
+///
+/// # Arguments
+///
+/// * `pipeline`: 目标 GStreamer 管线
+/// * `cfg`: ICE 媒体配置
+/// * `send_channels`: session → 发送 funnel 路由
+///
+/// returns: Result<(), GstStreamError>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn build_audio_send_branch(
     pipeline: &gst::Pipeline,
     cfg: &IceMediaConfig<'_>,
@@ -1306,7 +1434,7 @@ mod tests {
         rb.unwrap();
         wait_connected(&a).await;
         wait_connected(&b).await;
-        println!("ice_media loopback: both agents Connected");
+        tracing::info!("ice_media loopback: both agents Connected");
 
         // B → A: B 裸发字节, A 的 nicesrc → appsink 必须 5s 内收到
         // (nicesrc 私有 ctx 真的被迭代 + conncheck 回包路由未被收发
@@ -1317,7 +1445,7 @@ mod tests {
             .expect("nicesrc receive timeout")
             .expect("channel closed");
         assert_eq!(got, b"ping");
-        println!("ice_media loopback: nicesrc -> appsink received {got:?}");
+        tracing::info!("ice_media loopback: nicesrc -> appsink received {got:?}");
 
         // A → B: 走生产发送元件 appsrc → nicesink, B 裸收.
         for _ in 0..3 {
@@ -1329,7 +1457,7 @@ mod tests {
             .expect("nicesink send timeout")
             .expect("channel closed");
         assert_eq!(got, b"pong");
-        println!("ice_media loopback: appsrc -> nicesink delivered {got:?}");
+        tracing::info!("ice_media loopback: appsrc -> nicesink delivered {got:?}");
 
         pipeline.set_state(gst::State::Null).unwrap();
     }
@@ -1387,7 +1515,7 @@ mod tests {
         rb.unwrap();
         wait_connected(&a).await;
         wait_connected(&b).await;
-        println!("ice_media receive-only: both agents Connected");
+        tracing::info!("ice_media receive-only: both agents Connected");
 
         b.send(b"ping").await.unwrap();
         let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -1484,7 +1612,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        println!("ice_media component2: both agents selected component 2");
+        tracing::info!("ice_media component2: both agents selected component 2");
 
         // B → A: 走 component 2, A 的 nicesrc(2) → appsink.
         b.send_on(2, b"rtcp-ping").await.unwrap();
@@ -1502,7 +1630,7 @@ mod tests {
             .expect("nicesink(2) send timeout")
             .expect("channel closed");
         assert_eq!(got, b"rtcp-pong");
-        println!("ice_media component2: nicesink(2)/nicesrc(2) both delivered");
+        tracing::info!("ice_media component2: nicesink(2)/nicesrc(2) both delivered");
 
         pipeline.set_state(gst::State::Null).unwrap();
     }

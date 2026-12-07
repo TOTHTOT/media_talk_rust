@@ -67,6 +67,18 @@ impl LocalIce {
     }
 
     /// 把 ICE 属性注入普通 offer SDP.
+    ///
+    /// # Arguments
+    ///
+    /// * `plain`: 不带 ICE 属性的普通媒体 SDP
+    ///
+    /// returns: Result<String> — 带 ICE 凭据/候选和本端 RTCP 端口的 offer
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub fn offer_sdp(&self, plain: &str) -> Result<String> {
         let video = self
             .codecs
@@ -84,6 +96,19 @@ impl LocalIce {
 
     /// 按对端 offer 构造带 ICE 的 answer. 音频必须协商成 Opus; 视频可选,
     /// 只有对端选了 H264/H265 且本端建了视频 agent 时才带 ICE.
+    ///
+    /// # Arguments
+    ///
+    /// * `offer`: 对端 offer 的解析结果
+    /// * `local_ip`: 本机 IPv4, 用于 answer 的 c= 行
+    ///
+    /// returns: Result<Option<String>> — Some 为 answer SDP; 音频没有 Opus 时 None
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub fn answer_sdp(
         &mut self,
         offer: &OfferMedias,
@@ -123,6 +148,18 @@ impl LocalIce {
 
     /// 喂入对端标准媒体 SDP 中的 ICE 参数. 音频必须有; 视频只有在本端
     /// 启用了视频 agent 时才喂.
+    ///
+    /// # Arguments
+    ///
+    /// * `remote_text`: 对端 offer/answer 的 SDP 文本
+    ///
+    /// returns: Result<()>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub async fn add_remote(&self, remote_text: &str) -> Result<()> {
         let remote = sdp::parse_offer(remote_text).context("parse remote ICE SDP")?;
         self.add_remote_media(&remote).await
@@ -147,6 +184,18 @@ impl LocalIce {
     }
 
     /// 等已启用的媒体路 Connected (测试用; 生产路径由媒体管线先启动再等).
+    ///
+    /// # Arguments
+    ///
+    /// * 无: 使用内部 CONNECT_TIMEOUT
+    ///
+    /// returns: Result<(), ipcam_ice::IceError>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     #[cfg(test)]
     pub async fn wait_connected(&self) -> Result<(), ipcam_ice::IceError> {
         let audio = self.audio_agent().wait_connected(CONNECT_TIMEOUT);
@@ -171,6 +220,19 @@ impl LocalIce {
 
     /// 起 nicesink/nicesrc 媒体管线 (agent 所有权移入媒体句柄).
     /// 未协商视频时视频 agent 在这里关闭, 不进媒体管线.
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg`: 本机媒体源与视频限宽配置
+    /// * `tap`: 视频帧回调 (RGBA 帧)
+    ///
+    /// returns: Result<IceCallMedia>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
     pub fn into_media(mut self, cfg: &CallConfig, tap: &VideoFrameSink) -> Result<IceCallMedia> {
         let audio = self
             .audio_agent
@@ -227,6 +289,25 @@ impl Drop for LocalIce {
 ///
 /// 音频 agent 必选; 视频 agent 可选 (Linphone Desktop 默认 audio-only).
 /// 建失败或 gather 失败时, 已建 agent 随早期返回自动 Drop 关闭.
+///
+/// # Arguments
+///
+/// * `local_ip`: 本机 ICE 候选使用的 IPv4 地址
+/// * `stun`: 可选 STUN 服务器 URI
+/// * `controlling`: true = 主叫/offerer, false = 被叫/answerer
+/// * `want_video`: 是否需要视频 agent/blob
+/// * `audio_rtcp_mux`: 音频是否 RTCP mux
+/// * `video_rtcp_mux`: 视频是否 RTCP mux
+/// * `bundle`: true = 音视频共用一个 agent/5-tuple
+///
+/// returns: Result<LocalIce>
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
+// reason: ICE 准备参数是 SDP 协商的直接结果, 拆结构体会多一层映射.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     local_ip: Ipv4Addr,
@@ -353,9 +434,24 @@ pub async fn prepare(
 }
 
 /// 对端 answer 是否协商出可用的 Opus (视频可选).
+///
+/// # Arguments
+///
+/// * `peers`: 解析后的对端 answer
+///
+/// returns: Option<IceCodecs> — 音频不是 Opus 时 None
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn answer_supports_ice(peers: &PeerMedias) -> Option<IceCodecs> {
     let audio = peers.audio.as_ref()?;
-    if audio.addr.port() == 0 || !audio.codec.eq_ignore_ascii_case("opus") {
+    if audio.addr.port() == 0
+        || !audio.codec.eq_ignore_ascii_case("opus")
+        || audio.clock_rate_or(48_000) != 48_000
+    {
         return None;
     }
     let video = peers.video.as_ref().and_then(|p| {
@@ -366,11 +462,15 @@ pub fn answer_supports_ice(peers: &PeerMedias) -> Option<IceCodecs> {
         matches!(codec, VideoCodec::H264 | VideoCodec::H265).then_some(VideoRtpCodec::new(
             p.payload_type,
             codec,
-            90_000,
+            p.clock_rate_or(90_000),
         ))
     });
     Some(IceCodecs {
-        audio: AudioRtpCodec::new(audio.payload_type, AudioCodec::Opus, 48_000),
+        audio: AudioRtpCodec::new(
+            audio.payload_type,
+            AudioCodec::Opus,
+            audio.clock_rate_or(48_000),
+        ),
         video,
     })
 }
@@ -378,6 +478,18 @@ pub fn answer_supports_ice(peers: &PeerMedias) -> Option<IceCodecs> {
 /// 对端 offer 是否含 ICE 媒体链可用的 Opus (视频可选).
 ///
 /// 动态段 PT 不能写死: Linphone 默认 Opus 是 96, 本端 offer 用 111.
+///
+/// # Arguments
+///
+/// * `offer`: 解析后的对端 offer
+///
+/// returns: Option<IceCodecs> — 没有 Opus 时 None
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn offer_supports_ice(offer: &OfferMedias) -> Option<IceCodecs> {
     let audio = offer.audio.as_ref().and_then(|m| {
         if m.port == 0 {
@@ -386,27 +498,17 @@ pub fn offer_supports_ice(offer: &OfferMedias) -> Option<IceCodecs> {
         m.codecs
             .iter()
             .find(|c| c.codec.eq_ignore_ascii_case("opus") && c.clock_rate == 48_000)
-            .map(|c| AudioRtpCodec::new(c.payload_type, AudioCodec::Opus, 48_000))
+            .map(|c| AudioRtpCodec::new(c.payload_type, AudioCodec::Opus, c.clock_rate as u32))
     })?;
-    let video = offer.video.as_ref().and_then(|m| {
-        if m.port == 0 {
-            return None;
-        }
-        // H264 优先, H265 兜底; 两者都只按 rtpmap 判断, 不按 PT 数字.
-        m.codecs
+    let video = offer.video.as_ref().filter(|m| m.port != 0).and_then(|m| {
+        let (pt, codec, _fmtp) = negotiate::pick_video(offer, ice_video_pred)?;
+        let clock_rate = m
+            .codecs
             .iter()
-            .find_map(|c| match VideoCodec::from_name(&c.codec) {
-                VideoCodec::H264 => {
-                    Some(VideoRtpCodec::new(c.payload_type, VideoCodec::H264, 90_000))
-                }
-                _ => None,
-            })
-            .or_else(|| {
-                m.codecs.iter().find_map(|c| {
-                    (VideoCodec::from_name(&c.codec) == VideoCodec::H265)
-                        .then_some(VideoRtpCodec::new(c.payload_type, VideoCodec::H265, 90_000))
-                })
-            })
+            .find(|c| c.payload_type == pt)
+            .and_then(|c| (c.clock_rate > 0).then_some(c.clock_rate as u32))
+            .unwrap_or(90_000);
+        Some(VideoRtpCodec::new(pt, codec, clock_rate))
     });
     Some(IceCodecs { audio, video })
 }
@@ -431,6 +533,22 @@ fn ice_video_pred(name: &str) -> Option<VideoCodec> {
 /// answer 不回, Linphone 会为 RTCP 建 component 2, 连通检查可能永远
 /// 等不到该 component, 表现为 ICE 不 Connected 或没有媒体. 单 m-line
 /// 也回 `a=mid`, 避免部分实现对 BUNDLE offer 的 answer 校验过严.
+///
+/// # Arguments
+///
+/// * `answer`: 本端生成的 answer SDP
+/// * `offer_text`: 对端原始 offer SDP, 用于提取 mid/mux/group
+/// * `audio_rtcp`: 非 mux 时本端音频 RTCP 端口, mux 传 None
+/// * `video_rtcp`: 非 mux 时本端视频 RTCP 端口, mux 传 None
+/// * `bundle`: true = answer 写 a=group:BUNDLE + a=mid
+///
+/// returns: String — 补好传输属性的 answer SDP
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn mirror_offer_transport_attrs(
     answer: &str,
     offer_text: &str,
@@ -444,6 +562,21 @@ pub fn mirror_offer_transport_attrs(
 
 /// 按已解析的 offer transport 给普通 RTP answer 补 `a=rtcp-mux` /
 /// `a=rtcp:<port>`; 与 ICE 路径共用同一套注入规则.
+///
+/// # Arguments
+///
+/// * `answer`: 本端生成的 answer SDP
+/// * `offer`: 已解析的对端 offer
+/// * `audio_rtcp`: 非 mux 时本端音频 RTCP 端口, mux 传 None
+/// * `video_rtcp`: 非 mux 时本端视频 RTCP 端口, mux 传 None
+///
+/// returns: String — 补好传输属性的 answer SDP
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 pub fn answer_transport_attrs(
     answer: &str,
     offer: &OfferMedias,
@@ -502,6 +635,22 @@ struct OfferTransport {
     bundle_mids: Option<Vec<String>>,
 }
 
+/// 从原始 offer 提取每条 m-line 的 mid/rtcp-mux 和 BUNDLE 组.
+///
+/// 只解析传输相关属性, 不依赖完整 SDP 类型; 这样普通 RTP 和 ICE answer
+/// 可以共用同一套镜像规则, 避免 mux/BUNDLE 判定分散在调用点.
+///
+/// # Arguments
+///
+/// * `offer_text`: 对端原始 offer SDP
+///
+/// returns: OfferTransport — 音频/视频传输属性 + BUNDLE mid 列表
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn parse_offer_transport(offer_text: &str) -> OfferTransport {
     let mut sections: Vec<(String, MediaTransport)> = Vec::new();
     let mut current: Option<(String, MediaTransport)> = None;
@@ -572,6 +721,27 @@ pub fn offer_requests_bundle(offer_text: &str) -> bool {
         && mids.iter().any(|mid| mid == video)
 }
 
+/// 按 offer transport 给 answer 逐条 m-line 补 mid/mux/rtcp/BUNDLE.
+///
+/// 非 mux 写本端 `a=rtcp:<port>`, mux 只写 `a=rtcp-mux`; BUNDLE 时在
+/// 第一条 m-line 前插入 `a=group:BUNDLE`, 让 answer 的声明和实际
+/// 单 5-tuple 媒体管线一致.
+///
+/// # Arguments
+///
+/// * `answer`: 本端生成的 answer SDP
+/// * `transport`: 从 offer 提取的传输属性
+/// * `audio_rtcp`: 非 mux 时本端音频 RTCP 端口
+/// * `video_rtcp`: 非 mux 时本端视频 RTCP 端口
+/// * `bundle`: true = 写 a=group:BUNDLE
+///
+/// returns: String — 补好传输属性的 answer SDP
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 fn inject_answer_transport_attrs(
     answer: &str,
     transport: &OfferTransport,
@@ -1046,7 +1216,7 @@ mod tests {
         b.expect("answerer connected");
     }
 
-    /// H265-only 视频 offer: ICE 协商仍应选中 H265，而不是把视频拒掉.
+    /// H265-only 视频 offer: ICE 协商仍应选中 H265, 而不是把视频拒掉.
     #[test]
     fn h265_ice_offer_selects_h265() {
         let ip = Ipv4Addr::new(192, 168, 2, 109);

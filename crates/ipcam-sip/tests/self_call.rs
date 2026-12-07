@@ -186,7 +186,7 @@ async fn self_call_send_recv_file() -> Result<()> {
                 codec: VideoRtpCodec::new(
                     peer_video.payload_type,
                     VideoCodec::from_name(&peer_video.codec),
-                    90_000,
+                    peer_video.clock_rate_or(90_000),
                 ),
                 max_width: None,
             },

@@ -89,8 +89,23 @@ struct OutgoingOffer {
     transport: OutgoingTransport,
 }
 
-/// 准备 offer: ICE 开启时先建 agent 收集候选并写进 SDP, 否则绑定普通
-/// RTP socket. ICE 任一步失败都回退普通 RTP, 不让呼叫建立卡死.
+/// 为主叫准备媒体 offer: ICE 开启时先 gather 候选并写进 SDP, 否则绑定普通 RTP socket.
+///
+/// ICE 任一步失败都回退普通 RTP, 因为 STUN 不可达或候选不足不应阻断
+/// 整个呼叫; 普通 RTP 的 socket 也必须在 INVITE 前绑定并保持到通话结束,
+/// 这样 offer 里的端口就是实际收发端口, 对称 RTP 和媒体锚定才能工作.
+///
+/// # Arguments
+///
+/// * `ctx`: 主叫上下文 (本机 IP/STUN/媒体配置)
+///
+/// returns: Result<OutgoingOffer> — offer 字节和后续媒体传输方式
+///
+/// # Examples
+///
+/// ```
+///
+/// ```
 async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
     if ctx.base.call.ice.enabled {
         let local = ice::prepare(

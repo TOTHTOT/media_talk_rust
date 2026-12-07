@@ -22,6 +22,26 @@ pub struct IceCallMedia {
 
 impl IceCallMedia {
     /// agent 必须已连通并喂入对端 ICE; 本函数只负责起收发管线.
+    ///
+    /// # Arguments
+    ///
+    /// * `video_agent`: 可选视频 agent; BUNDLE 时为 None (复用音频 agent)
+    /// * `audio_agent`: 音频 agent; BUNDLE 时同一 agent 也承载视频
+    /// * `codecs`: 协商出的音频/视频编码与 PT
+    /// * `cfg`: 本机媒体源与视频限宽配置
+    /// * `tap`: 视频帧回调 (RGBA 帧)
+    /// * `audio_rtcp_mux`: 音频是否 RTCP mux
+    /// * `video_rtcp_mux`: 视频是否 RTCP mux
+    /// * `bundle`: true = 音视频共用同一 5-tuple
+    ///
+    /// returns: Result<Self, ipcam_gst::GstStreamError>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
+    // reason: 媒体管线参数本来就多, 拆成结构体反而增加调用方噪声.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         video_agent: Option<IceAgent>,
@@ -88,6 +108,19 @@ impl IceCallMedia {
 
     /// 诊断快照: 音频/视频各自的 ICE 状态与 RTP/RTCP component 选中路径.
     /// 双 component 时 RTP 通了不代表 RTCP 通, 日志要分开看.
+    ///
+    /// # Arguments
+    ///
+    /// * 无: 只读取 self 内部 agent 状态与选中路径
+    ///
+    /// returns: (音频状态, 音频 RTP 路径, 音频 RTCP 路径, 视频状态, 视频 RTP 路径, 视频 RTCP 路径)
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///
+    /// ```
+    // reason: 六元祖是给日志字段一次性展开用的, 定义局部结构体只会多一层命名.
     #[allow(clippy::type_complexity)]
     pub async fn debug_state(
         &self,

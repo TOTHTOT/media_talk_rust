@@ -243,7 +243,7 @@ async fn call_until_hangup(
             ipcam_gst::sendable_audio_codec(&p.codec).map(|codec| {
                 (
                     audio_port,
-                    AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()),
+                    AudioRtpCodec::new(p.payload_type, codec, p.clock_rate_or(codec.clock_rate())),
                 )
             })
         }),
@@ -253,7 +253,7 @@ async fn call_until_hangup(
             .and_then(|p| match VideoCodec::from_name(&p.codec) {
                 codec @ (VideoCodec::H264 | VideoCodec::H265) => Some((
                     video_port,
-                    VideoRtpCodec::new(p.payload_type, codec, 90_000),
+                    VideoRtpCodec::new(p.payload_type, codec, p.clock_rate_or(90_000)),
                 )),
                 _ => None,
             }),
@@ -277,7 +277,11 @@ async fn call_until_hangup(
             ipcam_gst::sendable_audio_codec(&p.codec)
                 .map(|codec| ipcam_gst::AudioDest {
                     addr: p.addr,
-                    codec: AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()),
+                    codec: AudioRtpCodec::new(
+                        p.payload_type,
+                        codec,
+                        p.clock_rate_or(codec.clock_rate()),
+                    ),
                 })
                 .or_else(|| {
                     warn!(codec = %p.codec, "answer picked an audio codec we cannot send, skip audio");
