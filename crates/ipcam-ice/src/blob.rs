@@ -41,6 +41,70 @@ impl IceBlob {
             .filter_map(|line| CandidateLine::parse(line.trim()).ok())
             .collect()
     }
+
+    /// 只保留指定 component 的候选行, 其余行原样保留.
+    ///
+    /// 对端即使声明 rtcp-mux, 也可能继续收集 component 2 候选; 本端
+    /// 单 component 的 agent 喂入这种 SDP 会被 libnice 整体拒绝. 过滤
+    /// 掉本地不会使用的 component 2 候选, 保留 ufrag/pwd 和媒体行.
+    pub fn retain_candidate_component(&self, component: u32) -> Self {
+        let mut out = String::with_capacity(self.0.len());
+        for raw in self.0.lines() {
+            let line = raw.trim_end_matches('\r');
+            if let Some(rest) = line.trim().strip_prefix("a=candidate:")
+                && rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|part| part.parse::<u32>().ok())
+                    .is_some_and(|candidate| candidate != component)
+            {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Self(out)
+    }
+
+    /// 只保留指定本机接口的候选 (host 地址或 srflx 的 raddr).
+    ///
+    /// libnice 0.1.17+ 会为每个 host 候选分配不同端口; 如果把所有网卡
+    /// 都写进 SDP, 对端会看到同一 component 的端口不断递增. SIP 的
+    /// `c=`/`m=` 已经选定了一个本机地址, 其余接口既不可达也不需要,
+    /// 这里按该地址裁剪, 让 host/srflx 都落在 m= 端口上.
+    pub fn retain_local_interface(&self, local_ip: IpAddr) -> Self {
+        let mut out = String::with_capacity(self.0.len());
+        for raw in self.0.lines() {
+            let line = raw.trim_end_matches('\r');
+            if let Some(rest) = line.trim().strip_prefix("a=candidate:") {
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let kind = fields.get(7).copied().unwrap_or_default();
+                let keep = match kind {
+                    "host" => fields
+                        .get(4)
+                        .and_then(|addr| addr.parse::<IpAddr>().ok())
+                        .is_some_and(|addr| addr == local_ip),
+                    "srflx" => candidate_raddr(rest) == Some(local_ip),
+                    // 本端不配置 TURN, relay 候选不会出现; 出现了也不该
+                    // 绕过 c= 选定的接口.
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Self(out)
+    }
+}
+
+/// 取候选行里 `raddr` 后的地址 (srflx 的本地基地址).
+fn candidate_raddr(rest: &str) -> Option<IpAddr> {
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let index = fields.iter().position(|field| *field == "raddr")?;
+    fields.get(index + 1)?.parse().ok()
 }
 
 /// 一条解析后的候选 (仅展示用, 不参与 ICE 逻辑).
@@ -148,5 +212,49 @@ mod tests {
         // 缺 port 的行不产生条目也不 panic.
         let blob = IceBlob::new_unchecked("a=candidate:1 1 UDP 100 10.0.0.1 typ host\r\n".into());
         assert!(blob.candidates().is_empty());
+    }
+
+    /// 只留指定 component, 且重写后的 blob 必须是 LF.
+    /// CRLF 会让 libnice 的 parse_remote_sdp 把整份 SDP 判失败.
+    #[test]
+    fn retain_candidate_component_keeps_one_and_uses_lf() {
+        let blob = IceBlob::new_unchecked(
+            "m=- 5000 ICE/SDP\r\n\
+             a=ice-ufrag:abcd\r\n\
+             a=ice-pwd:efghEFGHefghEFGHefgh\r\n\
+             a=candidate:1 1 UDP 100 192.168.1.5 5000 typ host\r\n\
+             a=candidate:1 2 UDP 99 192.168.1.5 5001 typ host\r\n"
+                .into(),
+        );
+        let filtered = blob.retain_candidate_component(1);
+        assert!(!filtered.as_str().contains('\r'), "blob must stay LF");
+        let cands = filtered.candidates();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].component, 1);
+    }
+
+    /// 只保留 c= 选定的本机接口, 避免 libnice 为其它网卡生成递增端口.
+    #[test]
+    fn retain_local_interface_keeps_host_and_matching_srflx() {
+        let blob = IceBlob::new_unchecked(
+            "m=- 51234 ICE/SDP\n\
+             a=ice-ufrag:abcd\n\
+             a=ice-pwd:efghEFGHefghEFGHefgh\n\
+             a=candidate:1 1 UDP 100 192.168.1.5 51234 typ host\n\
+             a=candidate:2 1 UDP 99 10.0.0.9 52000 typ host\n\
+             a=candidate:3 1 UDP 90 118.31.0.10 37891 typ srflx raddr 192.168.1.5 rport 51234\n\
+             a=candidate:4 1 UDP 80 118.31.0.11 37892 typ srflx raddr 10.0.0.9 rport 52000\n"
+                .into(),
+        );
+        let filtered = blob.retain_local_interface("192.168.1.5".parse().unwrap());
+        let cands = filtered.candidates();
+        assert_eq!(cands.len(), 2, "one host + one matching srflx");
+        let host = cands.iter().find(|c| c.kind == CandKind::Host).unwrap();
+        assert_eq!(host.port, 51234);
+        assert_eq!(host.address, "192.168.1.5".parse::<IpAddr>().unwrap());
+        assert!(
+            cands.iter().any(|c| c.kind == CandKind::Srflx),
+            "srflx for the selected interface must stay"
+        );
     }
 }

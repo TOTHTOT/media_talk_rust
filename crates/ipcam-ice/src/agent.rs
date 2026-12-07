@@ -591,6 +591,16 @@ impl IceAgent {
     ///
     /// ```
     pub async fn add_remote(&self, blob: &IceBlob) -> Result<(), IceError> {
+        // 单 component agent 不能接受 component 2 候选: libnice 会整份
+        // SDP 解析失败. 对端开 rtcp-mux 后仍可能收集 component 2, 所以
+        // 传入前先按本地 component 裁剪.
+        let filtered;
+        let blob = if self.components == 1 {
+            filtered = blob.retain_candidate_component(1);
+            &filtered
+        } else {
+            blob
+        };
         // blob 含内嵌 NUL 视为损坏的信令文本.
         let sdp = CString::new(blob.as_str()).map_err(|_| IceError::RemoteRejected)?;
         let parsed = self
@@ -897,6 +907,42 @@ unsafe extern "C" fn route_recv_trampoline(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// 真实 Linphone 风格的远端 audio blob: m= 端口与 component 1 host
+    /// 一致, 但即使开了 rtcp-mux 仍带 component 2 候选.
+    fn remote_audio_with_component2() -> IceBlob {
+        let offer = "v=0\r\n\
+             o=- 1 1 IN IP4 192.168.11.17\r\n\
+             s=-\r\n\
+             c=IN IP4 192.168.11.17\r\n\
+             t=0 0\r\n\
+             a=ice-ufrag:3cd27131\r\n\
+             a=ice-pwd:2b931e6a1f5b806a3d96f528\r\n\
+             m=audio 52251 RTP/AVP 111\r\n\
+             a=rtcp-mux\r\n\
+             a=candidate:1 1 UDP 2130706303 192.168.11.17 52251 typ host\r\n\
+             a=candidate:1 2 UDP 2130706302 192.168.11.17 52252 typ host\r\n";
+        crate::sdp::parse_offer(offer)
+            .expect("parse remote offer")
+            .audio
+            .expect("audio ICE")
+    }
+
+    /// 单 component agent 喂入带 component 2 的远端 SDP 不能被整份拒绝.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_component_accepts_remote_component2_candidate() {
+        let Ok(agent) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 1,
+        }) else {
+            return;
+        };
+        agent.local_blob().await.expect("gather local candidates");
+        let blob = remote_audio_with_component2();
+        let result = agent.add_remote(&blob).await;
+        assert!(result.is_ok(), "component 2 candidate rejected: {result:?}");
+    }
 
     #[test]
     fn parses_stun_uri_forms() {

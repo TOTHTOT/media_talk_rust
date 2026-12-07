@@ -359,7 +359,10 @@ pub async fn prepare(
             controlling,
             components: u32::from(!mux) + 1,
         })?;
-        let blob = agent.local_blob_within(GATHER_TIMEOUT).await?;
+        let blob = agent
+            .local_blob_within(GATHER_TIMEOUT)
+            .await?
+            .retain_local_interface(IpAddr::V4(local_ip));
         let port = endpoint(&blob, 1, "bundle")?;
         let rtcp_port = if mux {
             0
@@ -412,9 +415,18 @@ pub async fn prepare(
             audio_agent.local_blob_within(GATHER_TIMEOUT),
             video_agent.local_blob_within(GATHER_TIMEOUT),
         )?;
-        (audio, Some(video))
+        (
+            audio.retain_local_interface(IpAddr::V4(local_ip)),
+            Some(video.retain_local_interface(IpAddr::V4(local_ip))),
+        )
     } else {
-        (audio_agent.local_blob_within(GATHER_TIMEOUT).await?, None)
+        (
+            audio_agent
+                .local_blob_within(GATHER_TIMEOUT)
+                .await?
+                .retain_local_interface(IpAddr::V4(local_ip)),
+            None,
+        )
     };
     let audio_port = endpoint(&audio_blob, 1, "audio")?;
     let audio_rtcp_port = if audio_rtcp_mux {
@@ -1064,6 +1076,32 @@ mod tests {
         out
     }
 
+    /// 真实 Linphone BUNDLE offer 片段: 即使开了 rtcp-mux, 媒体段里
+    /// 仍带 component 2 候选; 单 component agent 必须能喂入.
+    const LINPHONE_BUNDLE_OFFER: &str = "v=0\r\n\
+        o=- 1 1 IN IP4 192.168.11.17\r\n\
+        s=Talk\r\n\
+        c=IN IP4 192.168.11.17\r\n\
+        t=0 0\r\n\
+        a=ice-ufrag:3cd27131\r\n\
+        a=ice-pwd:2b931e6a1f5b806a3d96f528\r\n\
+        a=group:BUNDLE as vs\r\n\
+        m=audio 52251 RTP/AVP 96\r\n\
+        a=rtpmap:96 opus/48000/2\r\n\
+        a=rtcp-mux\r\n\
+        a=mid:as\r\n\
+        a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+        a=candidate:1 1 UDP 2130706303 192.168.11.17 52251 typ host\r\n\
+        a=candidate:1 2 UDP 2130706302 192.168.11.17 52252 typ host\r\n\
+        m=video 52253 RTP/AVP 97\r\n\
+        a=rtpmap:97 H264/90000\r\n\
+        a=fmtp:97 profile-level-id=42801F\r\n\
+        a=rtcp-mux\r\n\
+        a=mid:vs\r\n\
+        a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+        a=candidate:2 1 UDP 2130706303 192.168.11.17 52253 typ host\r\n\
+        a=candidate:2 2 UDP 2130706302 192.168.11.17 52254 typ host\r\n";
+
     /// 只有音频的 Linphone 风格 offer: Opus 动态 PT 96, 不带视频.
     fn audio_only_offer(ip: Ipv4Addr, port: u16) -> String {
         format!(
@@ -1406,6 +1444,34 @@ mod tests {
         );
     }
 
+    /// 真实 Linphone BUNDLE offer 带 component 2 候选时, 本端单
+    /// component agent 不能整份拒绝; 这正是 `remote SDP rejected` 的
+    /// 回归点.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bundle_offer_with_component2_candidates_is_accepted() {
+        let ip = ipcam_sip::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        let Ok(mut local) = prepare(ip, None, false, true, true, true, true).await else {
+            return; // libnice 不可用
+        };
+        let offer = parse_offer_all(LINPHONE_BUNDLE_OFFER.as_bytes()).expect("parse offer");
+        let answer = local
+            .answer_sdp(&offer, ip)
+            .expect("answer build")
+            .expect("ICE answer");
+        let answer = mirror_offer_transport_attrs(
+            &answer,
+            LINPHONE_BUNDLE_OFFER,
+            local.audio_rtcp_endpoint(),
+            local.video_rtcp_endpoint(),
+            true,
+        );
+        assert!(answer.contains("a=group:BUNDLE as vs"), "answer:\n{answer}");
+        local
+            .add_remote(LINPHONE_BUNDLE_OFFER)
+            .await
+            .expect("component 2 candidates must not reject the offer");
+    }
+
     /// 真 BUNDLE offer: 单 agent/同端口, answer 写回 a=group:BUNDLE +
     /// a=mid, 两路 media 共用一个 5-tuple, 且音频 component 能连通.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1473,6 +1539,25 @@ mod tests {
                 .map(|mid| (mid.id, mid.mid.as_str())),
             Some((1, "1")),
             "video MID must come from offer extmap/mid"
+        );
+        let answer_hosts: Vec<&str> = answer
+            .lines()
+            .filter(|line| {
+                line.starts_with("a=candidate:")
+                    && line.contains(" 1 UDP ")
+                    && line.ends_with("typ host")
+            })
+            .collect();
+        assert_eq!(
+            answer_hosts.len(),
+            2,
+            "one host candidate per bundled m-line:\n{answer}"
+        );
+        assert!(
+            answer_hosts
+                .iter()
+                .all(|line| line.contains(&format!(" {} ", answerer.audio_port))),
+            "all host candidates must use the m= port:\n{answer}"
         );
 
         answerer.add_remote(&offer).await.expect("answerer remote");

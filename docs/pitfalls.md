@@ -616,6 +616,34 @@ answer 只保留了 rtpmap/fmtp, 视频异常时对端无法请求关键帧.
 **解法**: 只为 answer 选中的 PT 回写本端确实能处理的 `nack pli` /
 `ccm fir`; 通用 NACK/REMB 没有实现, 不要回写.
 
+### BUNDLE: 单 component agent 不能直接喂带 component 2 的远端 SDP
+
+**现象**: 本端回答 `a=group:BUNDLE`, 日志却在 `ICE media activation
+failed, sending BYE` 前面报 `error=remote SDP rejected`; 对端其实没有
+拒绝 answer, 是本端 `nice_agent_parse_remote_sdp` 整份解析失败.
+
+**根因**: 对端即使开了 `a=rtcp-mux`, 仍可能在媒体段里带 component 2
+候选. 本端 BUNDLE agent 只有 1 个 component, libnice 遇到不存在的
+component 候选会返回 -1, 整个 SDP 被丢弃. 这不是 component 2 候选本身
+非法, 而是本地没有对应 component.
+
+**解法**: 喂入前按本地 component 数裁剪远端候选 (只留 component 1).
+裁剪后的 blob 必须用 `\n` 分行; libnice 按 `\n` 切分且不 trim, CRLF 会
+让候选行最后一个 token 变成 `host\r`, 同样整份拒绝.
+
+### 候选端口递增: 只通告 c= 选定的本机接口
+
+**现象**: answer 里同一 component 1 的 host 候选端口一路递增
+(52258/52259/52260...), 每个本机网卡一个端口.
+
+**根因**: libnice 0.1.17+ 会为每个 host 候选分配不同端口; 把所有网卡
+都写进 SDP 就会看到端口递增. SIP 的 `c=` 和 `m=` 已经选定了本端地址,
+其它接口既不可达也没有必要暴露.
+
+**解法**: gather 后按 `local_ip` 过滤候选: 只保留该地址的 host 候选和
+`raddr` 指向该地址的 srflx; 这样 host/srflx 都落在 m= 端口上, 不再
+出现同一 component 的多端口候选.
+
 ### RTCP mux / component 2: 手机默认 offer 接不住
 
 **现象**: 手机 Linphone offer 没有 `a=rtcp-mux`, 而是
