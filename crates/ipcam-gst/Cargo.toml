@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 gstreamer-video = { workspace = true }
+gstreamer-rtp = { workspace = true }
 # udpsrc/udpsink 的 "socket" 属性类型 (GSocket): 对称 RTP 共享 socket 用
 gio = { workspace = true }
 # ICE 控制面: watch 状态订阅 + oneshot marshal (public API 依赖, 非仅测试)

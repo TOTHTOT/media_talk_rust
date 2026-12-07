@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use ipcam_gst::{
-    AudioRecv, IceCodecs, IceMediaConfig, IceMediaHandle, RawTaps, VideoFrameSink, start_ice_media,
+    AudioRecv, IceCodecs, IceMediaConfig, IceMediaHandle, RawTaps, RtpMid, VideoFrameSink,
+    start_ice_media,
 };
 use ipcam_ice::IceAgent;
 use tracing::warn;
@@ -33,6 +34,8 @@ impl IceCallMedia {
     /// * `audio_rtcp_mux`: 音频是否 RTCP mux
     /// * `video_rtcp_mux`: 视频是否 RTCP mux
     /// * `bundle`: true = 音视频共用同一 5-tuple
+    /// * `audio_mid`: BUNDLE 音频 MID 扩展; 非 BUNDLE 传 None
+    /// * `video_mid`: BUNDLE 视频 MID 扩展; 非 BUNDLE/无视频传 None
     ///
     /// returns: Result<Self, ipcam_gst::GstStreamError>
     ///
@@ -52,6 +55,8 @@ impl IceCallMedia {
         audio_rtcp_mux: bool,
         video_rtcp_mux: bool,
         bundle: bool,
+        audio_mid: Option<RtpMid>,
+        video_mid: Option<RtpMid>,
     ) -> Result<Self, ipcam_gst::GstStreamError> {
         let video_src = if bundle || video_agent.is_some() {
             let src = cfg.video_src.as_video_source();
@@ -84,6 +89,8 @@ impl IceCallMedia {
             audio_rtcp_mux,
             video_rtcp_mux,
             bundle,
+            audio_mid,
+            video_mid,
             taps: RawTaps {
                 video: video_tap,
                 audio: None,

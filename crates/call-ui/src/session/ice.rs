@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
-use ipcam_gst::VideoFrameSink;
+use ipcam_gst::{RtpMid, VideoFrameSink};
 use ipcam_ice::blob::IceBlob;
 use ipcam_ice::sdp::{self, RemoteMedia};
 use ipcam_ice::{IceAgent, IceConfig};
 use ipcam_sip::negotiate;
-use ipcam_sip::sdp::{OfferMedias, PT_H264, PT_OPUS, PeerMedias};
+use ipcam_sip::sdp::{OfferMedias, PT_H264, PT_OPUS, PeerMedias, extmap_id, extmap_is_sdes_mid};
 use tracing::info;
 
 use super::types::{CallConfig, RtpPorts};
@@ -44,6 +44,10 @@ pub struct LocalIce {
     pub video_rtcp_mux: bool,
     /// true = 音视频同一 ICE agent/5-tuple (真 BUNDLE).
     pub bundle: bool,
+    /// BUNDLE offer 的 audio m-line MID 扩展; 非 BUNDLE/无 mid 时为 None.
+    pub audio_mid: Option<RtpMid>,
+    /// BUNDLE offer 的 video m-line MID 扩展; 非 BUNDLE/无视频时 None.
+    pub video_mid: Option<RtpMid>,
     codecs: IceCodecs,
 }
 
@@ -125,14 +129,24 @@ impl LocalIce {
         let Some((audio_pt, AudioCodec::Opus)) = audio else {
             return Ok(None);
         };
+        self.audio_mid = mid_ext_for(offer.audio.as_ref());
+        self.video_mid = mid_ext_for(offer.video.as_ref());
         let video = match (&video, self.video_blob.as_ref()) {
             (Some((pt, codec @ (VideoCodec::H264 | VideoCodec::H265), _)), Some(_)) => {
-                Some(VideoRtpCodec::new(*pt, *codec, 90_000))
+                Some(VideoRtpCodec::new(
+                    *pt,
+                    *codec,
+                    offer_clock_rate(offer.video.as_ref(), *pt, 90_000),
+                ))
             }
             _ => None,
         };
         self.codecs = IceCodecs {
-            audio: AudioRtpCodec::new(audio_pt, AudioCodec::Opus, 48_000),
+            audio: AudioRtpCodec::new(
+                audio_pt,
+                AudioCodec::Opus,
+                offer_clock_rate(offer.audio.as_ref(), audio_pt, 48_000),
+            ),
             video,
         };
         let video_blob = video
@@ -252,6 +266,13 @@ impl LocalIce {
             }
             None
         };
+        // MID 扩展只在 BUNDLE 单 5-tuple 下有意义; 非 BUNDLE 每路独立
+        // 传输, 不需要也不应该给 RTP 头增加扩展.
+        let (audio_mid, video_mid) = if self.bundle {
+            (self.audio_mid.take(), self.video_mid.take())
+        } else {
+            (None, None)
+        };
         Ok(IceCallMedia::start(
             video,
             audio,
@@ -261,6 +282,8 @@ impl LocalIce {
             self.audio_rtcp_mux,
             self.video_rtcp_mux,
             self.bundle,
+            audio_mid,
+            video_mid,
         )?)
     }
 
@@ -359,6 +382,8 @@ pub async fn prepare(
             audio_rtcp_mux: mux,
             video_rtcp_mux: mux,
             bundle: true,
+            audio_mid: None,
+            video_mid: None,
             codecs: IceCodecs {
                 audio: AudioRtpCodec::new(PT_OPUS, AudioCodec::Opus, 48_000),
                 video: want_video.then_some(VideoRtpCodec::new(PT_H264, VideoCodec::H264, 90_000)),
@@ -426,6 +451,8 @@ pub async fn prepare(
         audio_rtcp_mux,
         video_rtcp_mux,
         bundle: false,
+        audio_mid: None,
+        video_mid: None,
         codecs: IceCodecs {
             audio: AudioRtpCodec::new(PT_OPUS, AudioCodec::Opus, 48_000),
             video: want_video.then_some(VideoRtpCodec::new(PT_H264, VideoCodec::H264, 90_000)),
@@ -586,6 +613,19 @@ pub fn answer_transport_attrs(
     let media = |media: Option<&ipcam_sip::sdp::OfferMedia>| MediaTransport {
         mid: media.and_then(|media| media.transport.mid.clone()),
         rtcp_mux: media.is_some_and(|media| media.transport.rtcp_mux),
+        extmaps: media
+            .map(|media| media.transport.extmaps.clone())
+            .unwrap_or_default(),
+        rtcp_fb: media
+            .map(|media| {
+                media
+                    .transport
+                    .rtcp_fb
+                    .iter()
+                    .map(|fb| (fb.payload_type, fb.feedback.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let transport = OfferTransport {
         audio: media(offer.audio.as_ref()),
@@ -624,6 +664,10 @@ pub(super) fn inject_rtcp_ports(sdp: &str, audio: Option<u16>, video: Option<u16
 struct MediaTransport {
     mid: Option<String>,
     rtcp_mux: bool,
+    /// offer 原始 extmap 值 (不含 `a=extmap:` 前缀).
+    extmaps: Vec<String>,
+    /// offer 的 rtcp-fb: (payload type, 反馈名).
+    rtcp_fb: Vec<(u8, String)>,
 }
 
 /// offer 里与本端传输相关的属性, 按 m-line 分开.
@@ -683,6 +727,21 @@ fn parse_offer_transport(offer_text: &str) -> OfferTransport {
             && let Some((_, current)) = current.as_mut()
         {
             current.rtcp_mux = true;
+        } else if let Some(value) = line.strip_prefix("a=extmap:")
+            && let Some((_, current)) = current.as_mut()
+        {
+            current.extmaps.push(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("a=rtcp-fb:")
+            && let Some((_, current)) = current.as_mut()
+        {
+            let mut parts = value.split_whitespace();
+            let Some(pt) = parts.next().and_then(|pt| pt.parse::<u8>().ok()) else {
+                continue;
+            };
+            let feedback = parts.collect::<Vec<_>>().join(" ");
+            if !feedback.is_empty() {
+                current.rtcp_fb.push((pt, feedback));
+            }
         }
     }
     if let Some(section) = current {
@@ -704,8 +763,9 @@ fn parse_offer_transport(offer_text: &str) -> OfferTransport {
 }
 
 /// offer 是否要求真 BUNDLE: 有 `a=group:BUNDLE`, 音视频两条 m-line 都在
-/// 组里, 且都声明 rtcp-mux. 本端 BUNDLE 路径要求 RTCP 与 RTP 同一
-/// transport; 非 mux 的 BUNDLE offer 回退为分开的 5-tuple.
+/// 组里, 都声明 rtcp-mux, 且都协商了 sdes:mid 扩展. 本端 BUNDLE 路径要求
+/// RTCP 与 RTP 同一 transport; 缺 mid 扩展时无法按 RFC 8843 分流, 回退为
+/// 分开的 5-tuple 更安全.
 pub fn offer_requests_bundle(offer_text: &str) -> bool {
     let transport = parse_offer_transport(offer_text);
     let Some(mids) = transport.bundle_mids.as_ref() else {
@@ -715,10 +775,45 @@ pub fn offer_requests_bundle(offer_text: &str) -> bool {
     else {
         return false;
     };
+    let has_mid_ext = |media: &MediaTransport| {
+        media
+            .extmaps
+            .iter()
+            .any(|extmap| extmap_is_sdes_mid(extmap))
+    };
     transport.audio.rtcp_mux
         && transport.video.rtcp_mux
+        && has_mid_ext(&transport.audio)
+        && has_mid_ext(&transport.video)
         && mids.iter().any(|mid| mid == audio)
         && mids.iter().any(|mid| mid == video)
+}
+
+/// 从 offer 的 rtpmap 读取指定 PT 的 clock-rate; 缺失/非法时用默认值.
+fn offer_clock_rate(media: Option<&ipcam_sip::sdp::OfferMedia>, pt: u8, fallback: u32) -> u32 {
+    media
+        .and_then(|media| media.codecs.iter().find(|codec| codec.payload_type == pt))
+        .and_then(|codec| (codec.clock_rate > 0).then_some(codec.clock_rate as u32))
+        .unwrap_or(fallback)
+}
+
+/// 从一条 offer m-line 提取 BUNDLE 需要的 MID 扩展参数.
+///
+/// 只有同时有 `a=mid` 和 sdes:mid extmap 才返回 Some; ID 用 offer 的
+/// 原值, 保证 answer 与 RTP 头里的扩展 ID 一致.
+fn mid_ext_for(media: Option<&ipcam_sip::sdp::OfferMedia>) -> Option<RtpMid> {
+    let media = media?;
+    let mid = media.transport.mid.as_deref()?;
+    let extmap = media
+        .transport
+        .extmaps
+        .iter()
+        .find(|extmap| extmap_is_sdes_mid(extmap))?;
+    let id = extmap_id(extmap).filter(|id| *id > 0)?;
+    Some(RtpMid {
+        id,
+        mid: mid.to_string(),
+    })
 }
 
 /// 按 offer transport 给 answer 逐条 m-line 补 mid/mux/rtcp/BUNDLE.
@@ -751,6 +846,10 @@ fn inject_answer_transport_attrs(
 ) -> String {
     if transport.audio.mid.is_none()
         && transport.video.mid.is_none()
+        && transport.audio.extmaps.is_empty()
+        && transport.video.extmaps.is_empty()
+        && transport.audio.rtcp_fb.is_empty()
+        && transport.video.rtcp_fb.is_empty()
         && !transport.audio.rtcp_mux
         && !transport.video.rtcp_mux
         && audio_rtcp.is_none()
@@ -764,18 +863,34 @@ fn inject_answer_transport_attrs(
     // 无法把 video 塞进 audio 的 BUNDLE transport; answer 明确不写
     // `a=group:BUNDLE`, 让对端对两条 m-line 各走各的 ICE.
     // BUNDLE: 单 agent/session, answer 写回 group + mid, 端口相同.
+    // 被拒的 m-line (answer 端口 0) 不放进 BUNDLE group: 它没有媒体
+    // transport, 留在 group 里会让对端等一条永远不会通的流.
+    let accepted = |media: &str| answer_accepts_media(answer, media);
     let bundle_mids: Vec<&str> = if bundle {
         [
-            transport.audio.mid.as_deref(),
-            transport.video.mid.as_deref(),
+            (transport.audio.mid.as_deref(), accepted("m=audio")),
+            (transport.video.mid.as_deref(), accepted("m=video")),
         ]
         .into_iter()
-        .flatten()
+        .filter_map(|(mid, accepted)| accepted.then_some(mid).flatten())
         .collect()
     } else {
         Vec::new()
     };
-    let mut out = String::with_capacity(answer.len() + 64);
+    // BUNDLE 的两条 m-line 必须都声明 sdes:mid; 若 offer 只在其中一条写了,
+    // 用同一条镜像到另一条, 避免 answer 自己造出半套 BUNDLE 声明.
+    let bundle_mid_ext = if bundle {
+        transport
+            .audio
+            .extmaps
+            .iter()
+            .chain(transport.video.extmaps.iter())
+            .find(|extmap| extmap_is_sdes_mid(extmap))
+            .cloned()
+    } else {
+        None
+    };
+    let mut out = String::with_capacity(answer.len() + 128);
     let mut wrote_group = false;
     for raw in answer.lines() {
         let line = raw.trim_end_matches('\r');
@@ -786,18 +901,66 @@ fn inject_answer_transport_attrs(
         out.push_str(line);
         out.push_str("\r\n");
         if line.starts_with("m=audio") {
-            push_media_transport_attrs(&mut out, &transport.audio, audio_rtcp);
+            push_media_transport_attrs(
+                &mut out,
+                &transport.audio,
+                audio_rtcp,
+                answer_payload_type(line),
+                bundle,
+                bundle_mid_ext.as_deref(),
+            );
         } else if line.starts_with("m=video") {
-            push_media_transport_attrs(&mut out, &transport.video, video_rtcp);
+            push_media_transport_attrs(
+                &mut out,
+                &transport.video,
+                video_rtcp,
+                answer_payload_type(line),
+                bundle,
+                bundle_mid_ext.as_deref(),
+            );
         }
     }
     out
+}
+
+/// answer 是否接受某路媒体 (对应 m= 行端口大于 0).
+fn answer_accepts_media(answer: &str, media_prefix: &str) -> bool {
+    answer.lines().any(|raw| {
+        let line = raw.trim_end_matches('\r');
+        line.starts_with(media_prefix) && answer_payload_type(line).is_some()
+    })
+}
+
+/// answer m= 行选中的 payload type; 端口 0 (拒路) 或格式异常返回 None.
+fn answer_payload_type(line: &str) -> Option<u8> {
+    let mut parts = line.strip_prefix("m=")?.split_whitespace();
+    parts.next()?; // media
+    let port = parts.next()?.parse::<u16>().ok()?;
+    parts.next()?; // proto
+    (port > 0)
+        .then(|| parts.next()?.parse::<u8>().ok())
+        .flatten()
+}
+
+/// answer 是否回写该 rtcp-fb.
+///
+/// 只回本端确实能处理的反馈: rtpsession 收到 PLI/FIR 会向上游发
+/// GstForceKeyUnit, 让编码器立刻出 IDR; 通用 NACK/REMB 等没有重传或
+/// 拥塞控制实现, 回写会误导对端.
+fn supported_rtcp_fb(feedback: &str) -> bool {
+    matches!(
+        feedback.to_ascii_lowercase().as_str(),
+        "nack pli" | "ccm fir"
+    )
 }
 
 fn push_media_transport_attrs(
     out: &mut String,
     transport: &MediaTransport,
     rtcp_port: Option<u16>,
+    selected_pt: Option<u8>,
+    bundle: bool,
+    bundle_mid_ext: Option<&str>,
 ) {
     if let Some(mid) = transport.mid.as_deref() {
         out.push_str(&format!("a=mid:{mid}\r\n"));
@@ -806,6 +969,30 @@ fn push_media_transport_attrs(
         out.push_str("a=rtcp-mux\r\n");
     } else if let Some(port) = rtcp_port {
         out.push_str(&format!("a=rtcp:{port}\r\n"));
+    }
+    if selected_pt.is_none() {
+        return;
+    }
+    // sdes:mid 只在真 BUNDLE 下有意义; 非 BUNDLE 每路独立传输, answer
+    // 不应协商一个实际不会写进 RTP 头的扩展.
+    if bundle {
+        let mut wrote_mid_ext = false;
+        for extmap in &transport.extmaps {
+            if extmap_is_sdes_mid(extmap) {
+                out.push_str(&format!("a=extmap:{extmap}\r\n"));
+                wrote_mid_ext = true;
+            }
+        }
+        if !wrote_mid_ext && let Some(extmap) = bundle_mid_ext {
+            out.push_str(&format!("a=extmap:{extmap}\r\n"));
+        }
+    }
+    if let Some(pt) = selected_pt {
+        for (fb_pt, feedback) in &transport.rtcp_fb {
+            if *fb_pt == pt && supported_rtcp_fb(feedback) {
+                out.push_str(&format!("a=rtcp-fb:{pt} {feedback}\r\n"));
+            }
+        }
     }
 }
 
@@ -863,9 +1050,15 @@ mod tests {
             if line.starts_with("t=") {
                 out.push_str("a=group:BUNDLE 0 1\r\n");
             } else if line.starts_with("m=audio") {
-                out.push_str("a=mid:0\r\na=rtcp-mux\r\n");
+                out.push_str(
+                    "a=mid:0\r\na=rtcp-mux\r\n\
+                     a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
+                );
             } else if line.starts_with("m=video") {
-                out.push_str("a=mid:1\r\na=rtcp-mux\r\n");
+                out.push_str(
+                    "a=mid:1\r\na=rtcp-mux\r\n\
+                     a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
+                );
             }
         }
         out
@@ -1019,6 +1212,62 @@ mod tests {
             "non-mux video must get a=rtcp after m=video:\n{out}"
         );
         assert!(out.contains("a=rtpmap:96 opus/48000/2"), "answer:\n{out}");
+    }
+
+    /// 声明了 group:BUNDLE + mux 但没有 sdes:mid 的 offer 不可信:
+    /// answer 不能单方面补扩展, 回退为分开的 transport.
+    #[test]
+    fn bundle_offer_without_mid_extmap_falls_back() {
+        let offer = "v=0\r\n\
+            a=group:BUNDLE as vs\r\n\
+            m=audio 60656 RTP/AVP 111\r\n\
+            a=mid:as\r\n\
+            a=rtcp-mux\r\n\
+            m=video 60656 RTP/AVP 97\r\n\
+            a=mid:vs\r\n\
+            a=rtcp-mux\r\n";
+        assert!(!offer_requests_bundle(offer));
+    }
+
+    /// BUNDLE answer 必须回写 sdes:mid, 且只为选中的 PT 回写能处理的
+    /// rtcp-fb; 否则 Linphone 会认为 BUNDLE 协商不完整.
+    #[test]
+    fn bundle_answer_mirrors_mid_extmap_and_rtcp_fb() {
+        let offer = "v=0\r\n\
+            a=group:BUNDLE as vs\r\n\
+            m=audio 60656 RTP/AVP 111\r\n\
+            a=mid:as\r\n\
+            a=rtcp-mux\r\n\
+            a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+            a=rtcp-fb:111 nack pli\r\n\
+            m=video 60656 RTP/AVP 97\r\n\
+            a=mid:vs\r\n\
+            a=rtcp-mux\r\n\
+            a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+            a=rtcp-fb:97 nack pli\r\n\
+            a=rtcp-fb:97 ccm fir\r\n";
+        let answer = "v=0\r\n\
+            c=IN IP4 192.168.11.17\r\n\
+            t=0 0\r\n\
+            m=audio 40000 RTP/AVP 111\r\n\
+            a=rtpmap:111 opus/48000/2\r\n\
+            m=video 40000 RTP/AVP 97\r\n\
+            a=rtpmap:97 H264/90000\r\n";
+        let out = mirror_offer_transport_attrs(answer, offer, None, None, true);
+        assert_eq!(
+            out.matches("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid")
+                .count(),
+            2,
+            "both m-lines need sdes:mid:\n{out}"
+        );
+        assert!(
+            out.contains("a=rtcp-fb:111 nack pli"),
+            "audio feedback missing:\n{out}"
+        );
+        assert!(
+            out.contains("a=rtcp-fb:97 nack pli") && out.contains("a=rtcp-fb:97 ccm fir"),
+            "video feedback missing:\n{out}"
+        );
     }
 
     /// Linphone Desktop 风格: audio-only + Opus 动态 PT 96.
@@ -1199,8 +1448,31 @@ mod tests {
         assert!(answer.contains("a=group:BUNDLE 0 1"), "answer:\n{answer}");
         assert!(answer.contains("a=mid:0") && answer.contains("a=mid:1"));
         assert_eq!(
+            answer
+                .matches("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid")
+                .count(),
+            2,
+            "BUNDLE answer must mirror sdes:mid on both m-lines:\n{answer}"
+        );
+        assert_eq!(
             answerer.audio_port, answerer.video_port,
             "BUNDLE m-lines share one port"
+        );
+        assert_eq!(
+            answerer
+                .audio_mid
+                .as_ref()
+                .map(|mid| (mid.id, mid.mid.as_str())),
+            Some((1, "0")),
+            "audio MID must come from offer extmap/mid"
+        );
+        assert_eq!(
+            answerer
+                .video_mid
+                .as_ref()
+                .map(|mid| (mid.id, mid.mid.as_str())),
+            Some((1, "1")),
+            "video MID must come from offer extmap/mid"
         );
 
         answerer.add_remote(&offer).await.expect("answerer remote");

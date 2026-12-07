@@ -459,7 +459,9 @@ async fn activate_incoming_ice(
         Ok(media) => Ok(Some(media::CallMedia::Ice(media))),
         Err(e) => {
             // answer 已经宣称 ICE, 无法再回退普通 RTP; 先 BYE 再报错,
-            // 避免对端停留在已接通状态.
+            // 避免对端停留在已接通状态. 这里必须把原始错误打出来, 否则
+            // 日志里只看到本端 BYE, 容易误判成对端先挂断.
+            warn!(error = %e, "ICE media activation failed, sending BYE");
             if let Err(bye) = dialog.bye_with_headers(None).await {
                 warn!(error = %bye, "failed to send BYE after ICE setup failure");
             }

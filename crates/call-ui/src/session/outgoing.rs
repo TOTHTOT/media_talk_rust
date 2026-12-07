@@ -80,7 +80,11 @@ enum OutgoingTransport {
         sockets: RecvSockets,
     },
     /// ICE: agent 已收集候选, offer 带 ICE; 失败时回退绑定同一批端口.
-    Ice { ports: RtpPorts, local: LocalIce },
+    /// LocalIce 明显大于 RTP 分支, 装箱避免整个 enum 被撑大.
+    Ice {
+        ports: RtpPorts,
+        local: Box<LocalIce>,
+    },
 }
 
 /// INVITE 前的媒体准备结果.
@@ -132,7 +136,10 @@ async fn prepare_offer(ctx: &OutgoingCtx) -> Result<OutgoingOffer> {
         info!(%ctx.callee, ?ports, "calling with ICE, SDP offer:\n{text}");
         return Ok(OutgoingOffer {
             bytes: text.into_bytes(),
-            transport: OutgoingTransport::Ice { ports, local },
+            transport: OutgoingTransport::Ice {
+                ports,
+                local: Box::new(local),
+            },
         });
     }
 
@@ -268,7 +275,7 @@ async fn activate_outgoing_media(
             media::start_outgoing(peers, &ports, sockets, &ctx.base.call, &ctx.base.tap),
         )),
         OutgoingTransport::Ice { ports, local } => {
-            activate_outgoing_ice(peers, answer_body, ctx, ports, local).await
+            activate_outgoing_ice(peers, answer_body, ctx, ports, *local).await
         }
     }
 }

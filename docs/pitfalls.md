@@ -592,6 +592,30 @@ checks.
 ICE. 真要 BUNDLE 需要单 agent + 单 component + RTP demux, 当前媒体
 链没做.
 
+### BUNDLE: answer 必须回写 sdes:mid, RTP 头也必须真的带 MID
+
+**现象**: Linphone 的 offer 带 `group:BUNDLE as vs`, 两条 m-line 都有
+`a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid`; answer 同意了 BUNDLE,
+却没回 `a=extmap`, 呼叫可能在 ACK 后立刻被挂断, 或媒体建立后对端收不到包.
+
+**根因**: BUNDLE 把音视频合到同一 5-tuple, 对端靠 RTP 头的 MID 把包分回
+m-line. 只回 `a=group:BUNDLE`/`a=mid` 而漏掉 extmap, 或 SDP 声明了 extmap
+但 payloader 没实际写扩展头, 都会让对端判定 BUNDLE 协商不完整.
+
+**解法**: answer 按 offer 原 ID 回写 sdes:mid; `ipcam-gst` 在 BUNDLE 的
+`rtph264pay`/`rtph265pay`/`rtpopuspay` 上挂 `rtphdrextmid`, mid 用
+`a=mid` 的值. 缺 sdes:mid 的 offer 不接 BUNDLE, 回退独立 5-tuple.
+
+### BUNDLE: 视频 rtcp-fb 不要整段丢弃
+
+**现象**: offer 的 H264 PT 带 `a=rtcp-fb:97 nack pli` / `ccm fir`,
+answer 只保留了 rtpmap/fmtp, 视频异常时对端无法请求关键帧.
+
+**根因**: answer 生成器没有镜像选中 PT 的反馈属性.
+
+**解法**: 只为 answer 选中的 PT 回写本端确实能处理的 `nack pli` /
+`ccm fir`; 通用 NACK/REMB 没有实现, 不要回写.
+
 ### RTCP mux / component 2: 手机默认 offer 接不住
 
 **现象**: 手机 Linphone offer 没有 `a=rtcp-mux`, 而是

@@ -366,6 +366,8 @@ fn begin_ice_media(
         audio_rtcp_mux: true,
         video_rtcp_mux: true,
         bundle: false,
+        audio_mid: None,
+        video_mid: None,
         taps: RawTaps {
             video: Some(tap.clone()),
             audio: None,

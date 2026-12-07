@@ -268,9 +268,38 @@ pub struct TransportSpec {
     pub rtcp_mux: bool,
     pub rtcp_port: Option<u16>,
     pub rtcp_fb: Vec<RtcpFeedback>,
+    /// `a=extmap:` 的原始值, 如 `1 urn:ietf:params:rtp-hdrext:sdes:mid`.
+    /// 保留原文是为了 answer 能按 offer 的 ID/方向原样回写, 不重新编号.
+    pub extmaps: Vec<String>,
     pub ssrc: Vec<u32>,
     /// 该 m-line 属于哪个 BUNDLE group (当前只认 "BUNDLE").
     pub bundle_group: Option<String>,
+}
+
+/// RFC 8843 BUNDLE 用来标识 RTP 包属于哪条 m-line 的 MID 扩展 URI.
+pub const SDES_MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
+
+/// 判断一条 extmap 原始值是否是 sdes:mid.
+///
+/// `a=extmap:` 的格式是 `<id>[/direction] <uri> [attributes]`, 所以 URI
+/// 在空白分隔后的第二段. 只有 sdes:mid 需要镜像: 其他扩展 (transport-cc
+/// 等) 本端没有实现, 回写会错误宣称支持.
+pub fn extmap_is_sdes_mid(value: &str) -> bool {
+    value
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|uri| uri.eq_ignore_ascii_case(SDES_MID_URI))
+}
+
+/// 从 extmap 原始值取扩展 ID (`<id>` 或 `<id>/<direction>` 的前半段).
+pub fn extmap_id(value: &str) -> Option<u32> {
+    value
+        .split_whitespace()
+        .next()?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +332,11 @@ impl TransportSpec {
                 "rtcp-fb".into(),
                 Some(format!("{} {}", fb.payload_type, fb.feedback)),
             ));
+        }
+        for extmap in &self.extmaps {
+            media
+                .attributes
+                .push(Attribute::Other("extmap".into(), Some(extmap.clone())));
         }
         for ssrc in &self.ssrc {
             media
@@ -525,6 +559,18 @@ fn transport_from_media(session_attrs: &[Attribute], media: &MediaDescription) -
             })
         })
         .collect();
+    let extmaps = media
+        .attributes
+        .iter()
+        .filter_map(|attr| {
+            let Attribute::Other(name, Some(value)) = attr else {
+                return None;
+            };
+            (name == "extmap")
+                .then(|| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .collect();
     let ssrc = media
         .attributes
         .iter()
@@ -557,6 +603,7 @@ fn transport_from_media(session_attrs: &[Attribute], media: &MediaDescription) -
         rtcp_mux,
         rtcp_port,
         rtcp_fb,
+        extmaps,
         ssrc,
         bundle_group,
     }
@@ -1116,11 +1163,13 @@ mod tests {
             "m=audio 5000 RTP/AVP 111\r\n",
             "a=mid:0\r\n",
             "a=rtcp-mux\r\n",
+            "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
             "a=rtcp-fb:111 nack pli\r\n",
             "a=ssrc:1234 cname:door\r\n",
             "m=video 5002 RTP/AVP 96\r\n",
             "a=mid:1\r\n",
             "a=rtcp-mux\r\n",
+            "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
             "a=rtcp-fb:96 ccm fir\r\n",
         );
         let medias = parse_offer_all(offer.as_bytes()).unwrap();
@@ -1136,6 +1185,12 @@ mod tests {
                 feedback: "nack pli".into()
             }]
         );
+        assert_eq!(
+            audio.transport.extmaps,
+            vec!["1 urn:ietf:params:rtp-hdrext:sdes:mid"]
+        );
+        assert!(extmap_is_sdes_mid(&audio.transport.extmaps[0]));
+        assert_eq!(extmap_id(&audio.transport.extmaps[0]), Some(1));
         assert_eq!(audio.transport.ssrc, vec![1234]);
         assert_eq!(video.transport.mid.as_deref(), Some("1"));
         assert!(video.transport.rtcp_mux);
@@ -1146,6 +1201,10 @@ mod tests {
                 payload_type: 96,
                 feedback: "ccm fir".into()
             }]
+        );
+        assert_eq!(
+            video.transport.extmaps,
+            vec!["1 urn:ietf:params:rtp-hdrext:sdes:mid"]
         );
     }
 
@@ -1166,12 +1225,17 @@ mod tests {
                 payload_type: 96,
                 feedback: "nack pli".into(),
             }],
+            extmaps: vec!["1 urn:ietf:params:rtp-hdrext:sdes:mid".into()],
             ..Default::default()
         };
         spec.apply_to(&mut answer.media_descriptions[0]);
         let text = answer.to_string();
         assert!(text.contains("a=mid:0"), "answer:\n{text}");
         assert!(text.contains("a=rtcp-mux"), "answer:\n{text}");
+        assert!(
+            text.contains("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid"),
+            "answer:\n{text}"
+        );
         assert!(text.contains("a=rtcp-fb:96 nack pli"), "answer:\n{text}");
     }
 

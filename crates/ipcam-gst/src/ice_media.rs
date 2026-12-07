@@ -37,6 +37,8 @@ use gstreamer::glib;
 use gstreamer::prelude::*;
 use gstreamer::{self as gst};
 use gstreamer_app as gst_app;
+use gstreamer_rtp as gst_rtp;
+use gstreamer_rtp::prelude::{RTPBasePayloadExt as _, RTPHeaderExtensionExt as _};
 use gstreamer_video as gst_video;
 use tracing::info;
 
@@ -53,6 +55,9 @@ use ipcam_ice::IceAgent;
 
 /// component 号: 每路媒体独立 agent, 单 stream 固定 component 1 (音视频共用).
 const COMP: u32 = 1;
+
+/// RFC 8843 的 MID 扩展 URI; 与 ipcam-sip 的 SDP 常量保持一致.
+const SDES_MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 
 /// 音频接收方式: 板子扬声器 / 仅 tap (开发机无 ALSA).
 #[derive(Debug, Clone)]
@@ -73,6 +78,17 @@ pub enum AudioRecv {
 pub struct IceCodecs {
     pub audio: AudioRtpCodec,
     pub video: Option<VideoRtpCodec>,
+}
+
+/// BUNDLE 用的 RTP MID 扩展参数.
+///
+/// `id` 必须和 answer 的 `a=extmap:<id>` 一致, `mid` 是该 m-line 的
+/// `a=mid` 值. 每个 RTP 包都要带这个扩展, 对端才能在共享 5-tuple 上
+/// 把包分回正确的媒体路.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtpMid {
+    pub id: u32,
+    pub mid: String,
 }
 
 /// ICE 媒体会话配置.
@@ -100,6 +116,10 @@ pub struct IceMediaConfig<'a> {
     /// true = 音视频共用一个 ICE agent/5-tuple 和 rtpbin session 0
     /// (真 BUNDLE). false = 每路独立 session 0/1.
     pub bundle: bool,
+    /// BUNDLE 时音频 m-line 的 MID 扩展; None = 非 BUNDLE, 不写扩展头.
+    pub audio_mid: Option<RtpMid>,
+    /// BUNDLE 时视频 m-line 的 MID 扩展; None = 非 BUNDLE/无视频.
+    pub video_mid: Option<RtpMid>,
     /// 收端帧回调 (video=RGBA 帧, audio=S16LE 块), 与 ingest tap 同语义;
     /// 视频收分支路仅在 video tap 存在时建 (无消费者不建, 同 ingest 纪律).
     pub taps: RawTaps,
@@ -889,6 +909,7 @@ fn build_video_send_branch(
         .ok_or_else(|| GstStreamError::InvalidConfig("ice media: video codec missing".into()))?;
     let pt = video.pt;
     let codec = video.codec;
+    let mid = cfg.video_mid.clone();
     let session = if cfg.bundle { 0 } else { 1 };
     let pipeline_cb = weak_pipeline(pipeline);
     let channels = send_channels.clone();
@@ -901,7 +922,7 @@ fn build_video_send_branch(
             .get(&session)
             .cloned()
             .ok_or_else(|| GstStreamError::Init("video send channel missing".into()))?;
-        link_video_send(&pipeline, &pad, channel, max_width, pt, codec)
+        link_video_send(&pipeline, &pad, channel, max_width, pt, codec, mid.as_ref())
     };
     match source {
         TrackSource::File(path) => {
@@ -959,6 +980,7 @@ fn build_audio_send_branch(
         )));
     }
     let pt = audio.pt;
+    let mid = cfg.audio_mid.clone();
     let pipeline_cb = weak_pipeline(pipeline);
     let channels = send_channels.clone();
     let on_pad = move |pad: gst::Pad| {
@@ -970,7 +992,7 @@ fn build_audio_send_branch(
             .get(&0)
             .cloned()
             .ok_or_else(|| GstStreamError::Init("audio send channel missing".into()))?;
-        link_audio_send(&pipeline, &pad, channel, pt)
+        link_audio_send(&pipeline, &pad, channel, pt, mid.as_ref())
     };
     match source {
         TrackSource::Mic => {
@@ -1054,6 +1076,29 @@ fn link_tee_optional(
     link_tee_branch(tee, &branch[0])
 }
 
+/// 给 RTP payloader 挂 sdes:mid 扩展.
+///
+/// BUNDLE 把音视频合到同一 5-tuple 后, 对端必须靠 RTP 头里的 MID 才能
+/// 把包分回 m-line; 只有 SDP 里的 `a=extmap` 而没有实际扩展头, Linphone
+/// 会认为媒体协商不完整. extmap ID 用 answer 里的值, 不能自己重新编号.
+fn add_mid_extension(pay: &gst::Element, mid: Option<&RtpMid>) -> Result<(), GstStreamError> {
+    let Some(mid) = mid else {
+        return Ok(());
+    };
+    let ext = gst_rtp::RTPHeaderExtension::create_from_uri(SDES_MID_URI).ok_or_else(|| {
+        GstStreamError::Init(format!("RTP header extension unavailable: {SDES_MID_URI}"))
+    })?;
+    ext.set_id(mid.id);
+    ext.set_property("mid", mid.mid.as_str());
+    let payload = pay
+        .clone()
+        .downcast::<gst_rtp::RTPBasePayload>()
+        .map_err(|_| GstStreamError::Init(format!("{} is not an RTP payloader", pay.name())))?;
+    payload.emit_add_extension(&ext);
+    info!(mid_id = mid.id, mid = %mid.mid, "RTP MID header extension enabled");
+    Ok(())
+}
+
 /// 视频发: 源支路 (rtp_send 复用, x264enc 基础五属性) →
 /// rtph264pay(pt=协商值, config-interval=1) → nicesink(1).
 /// 尾属性与 rtp_send/chain.rs 逐一对齐: config-interval=1 参数集周期重发;
@@ -1069,7 +1114,7 @@ fn link_tee_optional(
 /// * `max_width`: 发送限宽, 0 = 不限
 /// * `pt`: 协商出的视频 payload type
 /// * `codec`: H264/H265; 决定 encoder/parser/payloader
-/// * `bytes`: 字节计数器 (probe 挂 nicesink sink pad, 记 tx)
+/// * `mid`: BUNDLE 时的 MID 扩展; 非 BUNDLE 传 None
 ///
 /// returns: Result<(), GstStreamError>
 ///
@@ -1085,6 +1130,7 @@ fn link_video_send(
     max_width: u32,
     pt: u8,
     codec: VideoCodec,
+    mid: Option<&RtpMid>,
 ) -> Result<(), GstStreamError> {
     let capacity = (max_width > 0).then_some(max_width);
     let mut chain = video_source_branch(codec, capacity)?;
@@ -1096,6 +1142,7 @@ fn link_video_send(
     if pay.find_property("config-interval").is_some() {
         pay.set_property("config-interval", 1i32);
     }
+    add_mid_extension(&pay, mid)?;
     chain.push(pay);
     plug_chain(pipeline, raw_pad, &chain, "ice video send")?;
     link_send_input(&chain, &channel, "ice video")?;
@@ -1133,7 +1180,7 @@ fn link_send_input(
 /// * `raw_pad`: 音频源解码出的裸流 pad
 /// * `agent`: 共享 NiceAgent 指针
 /// * `pt`: 协商出的 Opus payload type
-/// * `bytes`: 字节计数器 (probe 挂 nicesink sink pad, 记 tx)
+/// * `mid`: BUNDLE 时的 MID 扩展; 非 BUNDLE 传 None
 ///
 /// returns: Result<(), GstStreamError>
 ///
@@ -1147,6 +1194,7 @@ fn link_audio_send(
     raw_pad: &gst::Pad,
     channel: SendChannel,
     pt: u8,
+    mid: Option<&RtpMid>,
 ) -> Result<(), GstStreamError> {
     let mut chain = audio_source_branch()?;
     // Opus 定死 48kHz/stereo; capsfilter 强制输出格式, 不依赖源采样率
@@ -1162,6 +1210,7 @@ fn link_audio_send(
     let enc = make("opusenc")?;
     let pay = make("rtpopuspay")?;
     pay.set_property("pt", pt as u32);
+    add_mid_extension(&pay, mid)?;
     chain.extend([caps, enc, pay]);
     plug_chain(pipeline, raw_pad, &chain, "ice audio send")?;
     link_send_input(&chain, &channel, "ice audio")?;
@@ -1352,6 +1401,47 @@ mod tests {
                 _ = tokio::time::sleep_until(deadline) => panic!("ICE not connected"),
             }
         }
+    }
+
+    /// 从 RTP 包解析 one-byte header extension 里的 MID.
+    ///
+    /// 只用于测试: 跳过 CSRC, 校验 0xBEDE profile, 再按 id/len 遍历;
+    /// 找不到或格式不认识返回 None.
+    fn rtp_mid(packet: &[u8]) -> Option<String> {
+        if packet.len() < 12 || packet[0] & 0x10 == 0 {
+            return None;
+        }
+        let mut off = 12 + 4 * usize::from(packet[0] & 0x0f);
+        if packet.len() < off + 4 {
+            return None;
+        }
+        let profile = u16::from_be_bytes([packet[off], packet[off + 1]]);
+        if profile != 0xBEDE {
+            return None;
+        }
+        let words = usize::from(u16::from_be_bytes([packet[off + 2], packet[off + 3]]));
+        off += 4;
+        let end = off + words * 4;
+        if packet.len() < end {
+            return None;
+        }
+        while off < end {
+            let header = packet[off];
+            if header == 0 {
+                off += 1;
+                continue;
+            }
+            let id = header >> 4;
+            let len = usize::from(header & 0x0f) + 1;
+            if off + 1 + len > end {
+                return None;
+            }
+            if id == 1 {
+                return Some(String::from_utf8_lossy(&packet[off + 1..off + 1 + len]).to_string());
+            }
+            off += 1 + len;
+        }
+        None
     }
 
     /// 真实数据面环回 (非图形状断言): 双 agent 本机打洞 (Task 3 模式),
@@ -1684,6 +1774,8 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: false,
             bundle: false,
+            audio_mid: None,
+            video_mid: None,
             taps: RawTaps {
                 video: Some(tap),
                 audio: None,
@@ -1774,6 +1866,8 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: false,
             bundle: false,
+            audio_mid: None,
+            video_mid: None,
             taps: RawTaps {
                 video: Some(tap),
                 audio: None,
@@ -1860,6 +1954,8 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: true,
             bundle: false,
+            audio_mid: None,
+            video_mid: None,
             taps: RawTaps {
                 video: None,
                 audio: None,
@@ -1956,6 +2052,8 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: true,
             bundle: false,
+            audio_mid: None,
+            video_mid: None,
             taps: RawTaps {
                 video: None,
                 audio: None,
@@ -2049,6 +2147,8 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: true,
             bundle: false,
+            audio_mid: None,
+            video_mid: None,
             taps: RawTaps {
                 video: None,
                 audio: None,
@@ -2167,6 +2267,14 @@ mod tests {
             audio_rtcp_mux: true,
             video_rtcp_mux: true,
             bundle: true,
+            audio_mid: Some(RtpMid {
+                id: 1,
+                mid: "0".into(),
+            }),
+            video_mid: Some(RtpMid {
+                id: 1,
+                mid: "1".into(),
+            }),
             taps: RawTaps {
                 video: None,
                 audio: None,
@@ -2217,6 +2325,20 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+
+        let mids: Vec<String> = packets
+            .lock()
+            .iter()
+            .filter_map(|packet| rtp_mid(packet))
+            .collect();
+        assert!(
+            mids.iter().any(|mid| mid == "0"),
+            "audio RTP missing MID extension, saw {mids:?}"
+        );
+        assert!(
+            mids.iter().any(|mid| mid == "1"),
+            "video RTP missing MID extension, saw {mids:?}"
+        );
 
         media.stop();
     }

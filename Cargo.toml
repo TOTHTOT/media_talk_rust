@@ -61,6 +61,9 @@ oxvif = { version = "=0.15.0", default-features = false, features = ["mock"] }
 gstreamer = "0.25.3"
 gstreamer-app = "0.25.2"
 gstreamer-video = "0.25.3"
+# RTPHeaderExtension / RTPBasePayload: BUNDLE 的 sdes:mid 扩展要挂到
+# payloader 上, 普通 gstreamer crate 不暴露这两个类型.
+gstreamer-rtp = { version = "0.25", features = ["v1_20"] }
 # 与 gstreamer 0.25 同属 glib 0.22 生态 (udpsrc/udpsink 的 GSocket 属性)
 gio = "0.22"
 # ipcam-ice: 直依赖 (同 glib 0.22 生态; 不再借道 gstreamer 拿 glib)
