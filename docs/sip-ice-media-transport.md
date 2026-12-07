@@ -1,6 +1,6 @@
 # SIP/ICE 媒体传输改造：实现流程
 
-> 基线：`master@d34c73d`。本文记录本次 SIP/ICE 媒体传输改造的协商流程、
+> 基线：`master@7570603`。本文记录本次 SIP/ICE 媒体传输改造的协商流程、
 > 媒体管线拓扑、关键类型和验证边界；设计取舍与更底层的 `rtpbin` 行为见
 > [av-sync.md](av-sync.md) 与 `openspec/changes/sip-ice-media-transport/`。
 
@@ -387,6 +387,7 @@ cargo test --workspace --features sw-decode
 | `8978e02` | SDP `TransportSpec` 按 m-line 解析与生成 |
 | `42f3cd4` | component 2、rtpbin 同步/SR、PLI、BUNDLE 主体实现 |
 | `d34c73d` | call 示例接入 rtpbin 并声明 RTCP 端口 |
+| `7570603` | 统一 `RtpCodec`，H264/H265 双向收发，H265 SR/统计回归 |
 
 ## 14. Review 建议顺序
 
