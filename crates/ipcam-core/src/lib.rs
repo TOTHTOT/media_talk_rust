@@ -46,6 +46,31 @@ pub enum AudioCodec {
     Unknown,
 }
 
+/// 一路 RTP 编码的协商结果: payload type + 编码身份 + 时钟.
+///
+/// PT 只在同一份 SDP 内有意义, 不能单独当编码枚举用; 把 `codec` 和
+/// `pt` 绑在一起, 普通 RTP 与 ICE 共用同一份协商结果. 复用同一编码
+/// 时, 对端给的 PT 可能不同 (Opus 可能是 96/111/...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtpCodec<C> {
+    pub pt: u8,
+    pub codec: C,
+    pub clock_rate: u32,
+}
+
+impl<C> RtpCodec<C> {
+    pub const fn new(pt: u8, codec: C, clock_rate: u32) -> Self {
+        Self {
+            pt,
+            codec,
+            clock_rate,
+        }
+    }
+}
+
+pub type AudioRtpCodec = RtpCodec<AudioCodec>;
+pub type VideoRtpCodec = RtpCodec<VideoCodec>;
+
 impl AudioCodec {
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_uppercase().as_str() {
@@ -74,6 +99,16 @@ impl AudioCodec {
             Self::G711U => Some(0),
             Self::G711A => Some(8),
             _ => None,
+        }
+    }
+
+    /// 编码的常用 RTP 时钟. 实际值仍以 rtpmap 为准; 这里用于本端生成
+    /// offer/从 answer 收窄时补 clock_rate.
+    pub const fn clock_rate(self) -> u32 {
+        match self {
+            Self::Opus | Self::Aac => 48_000,
+            Self::G711A | Self::G711U => 8_000,
+            Self::Unknown => 0,
         }
     }
 

@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::VideoFrameSink;
 use ipcam_ice::blob::IceBlob;
 use ipcam_ice::sdp::{self, RemoteMedia};
@@ -68,7 +68,12 @@ impl LocalIce {
 
     /// 把 ICE 属性注入普通 offer SDP.
     pub fn offer_sdp(&self, plain: &str) -> Result<String> {
-        let video = self.codecs.video_pt.and(self.video_blob.as_ref());
+        let video = self
+            .codecs
+            .video
+            .is_some()
+            .then_some(self.video_blob.as_ref())
+            .flatten();
         let sdp = sdp::append_ice(plain, video, Some(&self.audio_blob))?;
         Ok(inject_rtcp_ports(
             &sdp,
@@ -78,7 +83,7 @@ impl LocalIce {
     }
 
     /// 按对端 offer 构造带 ICE 的 answer. 音频必须协商成 Opus; 视频可选,
-    /// 只有对端选了 H264 且本端建了视频 agent 时才带 ICE.
+    /// 只有对端选了 H264/H265 且本端建了视频 agent 时才带 ICE.
     pub fn answer_sdp(
         &mut self,
         offer: &OfferMedias,
@@ -95,12 +100,20 @@ impl LocalIce {
         let Some((audio_pt, AudioCodec::Opus)) = audio else {
             return Ok(None);
         };
-        let video_pt = match (&video, self.video_blob.as_ref()) {
-            (Some((pt, VideoCodec::H264, _)), Some(_)) => Some(*pt),
+        let video = match (&video, self.video_blob.as_ref()) {
+            (Some((pt, codec @ (VideoCodec::H264 | VideoCodec::H265), _)), Some(_)) => {
+                Some(VideoRtpCodec::new(*pt, *codec, 90_000))
+            }
             _ => None,
         };
-        self.codecs = IceCodecs { audio_pt, video_pt };
-        let video_blob = video_pt.and(self.video_blob.as_ref());
+        self.codecs = IceCodecs {
+            audio: AudioRtpCodec::new(audio_pt, AudioCodec::Opus, 48_000),
+            video,
+        };
+        let video_blob = video
+            .is_some()
+            .then_some(self.video_blob.as_ref())
+            .flatten();
         Ok(Some(sdp::append_ice(
             &answer,
             video_blob,
@@ -125,7 +138,7 @@ impl LocalIce {
             // 真 BUNDLE: 音视频共用同一个 agent, 对端候选只喂一次.
             return Ok(());
         }
-        if self.codecs.video_pt.is_some()
+        if self.codecs.video.is_some()
             && let (Some(video), Some(agent)) = (remote.video.as_ref(), self.video_agent.as_ref())
         {
             agent.add_remote(video).await?;
@@ -151,7 +164,7 @@ impl LocalIce {
     /// 覆盖协商出的 payload type (主叫在 answer 到达后调用).
     pub fn set_codecs(&mut self, mut codecs: IceCodecs) {
         if self.video_agent.is_none() {
-            codecs.video_pt = None;
+            codecs.video = None;
         }
         self.codecs = codecs;
     }
@@ -169,7 +182,7 @@ impl LocalIce {
                 video.close();
             }
             None
-        } else if self.codecs.video_pt.is_some() {
+        } else if self.codecs.video.is_some() {
             self.video_agent.take()
         } else {
             if let Some(video) = self.video_agent.take() {
@@ -266,8 +279,8 @@ pub async fn prepare(
             video_rtcp_mux: mux,
             bundle: true,
             codecs: IceCodecs {
-                audio_pt: PT_OPUS,
-                video_pt: want_video.then_some(PT_H264),
+                audio: AudioRtpCodec::new(PT_OPUS, AudioCodec::Opus, 48_000),
+                video: want_video.then_some(VideoRtpCodec::new(PT_H264, VideoCodec::H264, 90_000)),
             },
         });
     }
@@ -333,8 +346,8 @@ pub async fn prepare(
         video_rtcp_mux,
         bundle: false,
         codecs: IceCodecs {
-            audio_pt: PT_OPUS,
-            video_pt: want_video.then_some(PT_H264),
+            audio: AudioRtpCodec::new(PT_OPUS, AudioCodec::Opus, 48_000),
+            video: want_video.then_some(VideoRtpCodec::new(PT_H264, VideoCodec::H264, 90_000)),
         },
     })
 }
@@ -345,12 +358,20 @@ pub fn answer_supports_ice(peers: &PeerMedias) -> Option<IceCodecs> {
     if audio.addr.port() == 0 || !audio.codec.eq_ignore_ascii_case("opus") {
         return None;
     }
-    let video_pt = peers.video.as_ref().and_then(|p| {
-        (p.addr.port() != 0 && p.codec.eq_ignore_ascii_case("h264")).then_some(p.payload_type)
+    let video = peers.video.as_ref().and_then(|p| {
+        if p.addr.port() == 0 {
+            return None;
+        }
+        let codec = VideoCodec::from_name(&p.codec);
+        matches!(codec, VideoCodec::H264 | VideoCodec::H265).then_some(VideoRtpCodec::new(
+            p.payload_type,
+            codec,
+            90_000,
+        ))
     });
     Some(IceCodecs {
-        audio_pt: audio.payload_type,
-        video_pt,
+        audio: AudioRtpCodec::new(audio.payload_type, AudioCodec::Opus, 48_000),
+        video,
     })
 }
 
@@ -358,25 +379,36 @@ pub fn answer_supports_ice(peers: &PeerMedias) -> Option<IceCodecs> {
 ///
 /// 动态段 PT 不能写死: Linphone 默认 Opus 是 96, 本端 offer 用 111.
 pub fn offer_supports_ice(offer: &OfferMedias) -> Option<IceCodecs> {
-    let audio_pt = offer.audio.as_ref().and_then(|m| {
+    let audio = offer.audio.as_ref().and_then(|m| {
         if m.port == 0 {
             return None;
         }
         m.codecs
             .iter()
             .find(|c| c.codec.eq_ignore_ascii_case("opus") && c.clock_rate == 48_000)
-            .map(|c| c.payload_type)
+            .map(|c| AudioRtpCodec::new(c.payload_type, AudioCodec::Opus, 48_000))
     })?;
-    let video_pt = offer.video.as_ref().and_then(|m| {
+    let video = offer.video.as_ref().and_then(|m| {
         if m.port == 0 {
             return None;
         }
+        // H264 优先, H265 兜底; 两者都只按 rtpmap 判断, 不按 PT 数字.
         m.codecs
             .iter()
-            .find(|c| c.codec.eq_ignore_ascii_case("h264"))
-            .map(|c| c.payload_type)
+            .find_map(|c| match VideoCodec::from_name(&c.codec) {
+                VideoCodec::H264 => {
+                    Some(VideoRtpCodec::new(c.payload_type, VideoCodec::H264, 90_000))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                m.codecs.iter().find_map(|c| {
+                    (VideoCodec::from_name(&c.codec) == VideoCodec::H265)
+                        .then_some(VideoRtpCodec::new(c.payload_type, VideoCodec::H265, 90_000))
+                })
+            })
     });
-    Some(IceCodecs { audio_pt, video_pt })
+    Some(IceCodecs { audio, video })
 }
 
 /// ICE 音频协商谓词: 只接受 Opus.
@@ -385,10 +417,12 @@ pub fn ice_audio_pred(name: &str) -> Option<AudioCodec> {
         .then_some(AudioCodec::Opus)
 }
 
-/// ICE 视频协商谓词: 只接受 H264.
+/// ICE 视频协商谓词: 接受 H264/H265.
 fn ice_video_pred(name: &str) -> Option<VideoCodec> {
-    name.eq_ignore_ascii_case("h264")
-        .then_some(VideoCodec::H264)
+    match VideoCodec::from_name(name) {
+        vc @ (VideoCodec::H264 | VideoCodec::H265) => Some(vc),
+        _ => None,
+    }
 }
 
 /// 把 offer 里影响传输的属性镜像到 answer.
@@ -701,8 +735,8 @@ mod tests {
         let offer = offerer.offer_sdp(&plain).expect("offer SDP");
         let parsed_offer = parse_offer_all(offer.as_bytes()).expect("parse offer");
         let offer_codecs = offer_supports_ice(&parsed_offer).expect("offer ICE codecs");
-        assert_eq!(offer_codecs.audio_pt, PT_OPUS);
-        assert_eq!(offer_codecs.video_pt, Some(PT_H264));
+        assert_eq!(offer_codecs.audio.pt, PT_OPUS);
+        assert_eq!(offer_codecs.video.map(|v| v.pt), Some(PT_H264));
         let offer_ice = ipcam_ice::sdp::parse_offer(&offer).expect("offer ICE");
         assert!(offer_ice.video.is_some() && offer_ice.audio.is_some());
 
@@ -717,8 +751,8 @@ mod tests {
         let parsed_answer =
             ipcam_sip::sdp::parse_answer_all(answer.as_bytes()).expect("parse answer");
         let answer_codecs = answer_supports_ice(&parsed_answer).expect("answer ICE codecs");
-        assert_eq!(answer_codecs.audio_pt, PT_OPUS);
-        assert_eq!(answer_codecs.video_pt, Some(PT_H264));
+        assert_eq!(answer_codecs.audio.pt, PT_OPUS);
+        assert_eq!(answer_codecs.video.map(|v| v.pt), Some(PT_H264));
         assert_eq!(parsed_answer.audio.as_ref().unwrap().payload_type, PT_OPUS);
         assert_eq!(parsed_answer.video.as_ref().unwrap().payload_type, PT_H264);
         let answer_ice = ipcam_ice::sdp::parse_offer(&answer).expect("answer ICE");
@@ -829,8 +863,8 @@ mod tests {
         let offer = offerer.offer_sdp(&plain).expect("offer SDP");
         let parsed_offer = parse_offer_all(offer.as_bytes()).expect("parse offer");
         let offer_codecs = offer_supports_ice(&parsed_offer).expect("audio-only ICE offer");
-        assert_eq!(offer_codecs.audio_pt, 96);
-        assert_eq!(offer_codecs.video_pt, None);
+        assert_eq!(offer_codecs.audio.pt, 96);
+        assert_eq!(offer_codecs.video.map(|v| v.pt), None);
         let offer_ice = ipcam_ice::sdp::parse_offer(&offer).expect("offer ICE");
         assert!(offer_ice.audio.is_some());
         assert!(offer_ice.video.is_none());
@@ -852,8 +886,8 @@ mod tests {
         let parsed_answer =
             ipcam_sip::sdp::parse_answer_all(answer.as_bytes()).expect("parse answer");
         let answer_codecs = answer_supports_ice(&parsed_answer).expect("audio-only ICE answer");
-        assert_eq!(answer_codecs.audio_pt, 96);
-        assert_eq!(answer_codecs.video_pt, None);
+        assert_eq!(answer_codecs.audio.pt, 96);
+        assert_eq!(answer_codecs.video.map(|v| v.pt), None);
         let answer_ice = ipcam_ice::sdp::parse_offer(&answer).expect("answer ICE");
         assert!(answer_ice.audio.is_some());
         assert!(answer_ice.video.is_none());
@@ -1010,6 +1044,39 @@ mod tests {
         let (a, b) = tokio::join!(offerer.wait_connected(), answerer.wait_connected());
         a.expect("offerer connected");
         b.expect("answerer connected");
+    }
+
+    /// H265-only 视频 offer: ICE 协商仍应选中 H265，而不是把视频拒掉.
+    #[test]
+    fn h265_ice_offer_selects_h265() {
+        let ip = Ipv4Addr::new(192, 168, 2, 109);
+        let offer = format!(
+            "v=0\r\n\
+             o=- 1 1 IN IP4 {ip}\r\n\
+             s=-\r\n\
+             c=IN IP4 {ip}\r\n\
+             t=0 0\r\n\
+             m=audio 5000 RTP/AVP 96\r\n\
+             a=rtpmap:96 opus/48000/2\r\n\
+             a=ice-ufrag:abcd\r\n\
+             a=ice-pwd:efghEFGHefghEFGHefgh\r\n\
+             a=candidate:1 1 UDP 2015363327 {ip} 5000 typ host\r\n\
+             a=end-of-candidates\r\n\
+             m=video 5002 RTP/AVP 97\r\n\
+             a=rtpmap:97 H265/90000\r\n\
+             a=ice-ufrag:abcd\r\n\
+             a=ice-pwd:efghEFGHefghEFGHefgh\r\n\
+             a=candidate:1 1 UDP 2015363327 {ip} 5002 typ host\r\n\
+             a=end-of-candidates\r\n"
+        );
+        let parsed = parse_offer_all(offer.as_bytes()).expect("parse H265 offer");
+        let codecs = offer_supports_ice(&parsed).expect("ICE codecs");
+        assert_eq!(codecs.audio.pt, 96);
+        assert_eq!(codecs.audio.codec, AudioCodec::Opus);
+        let video = codecs.video.expect("H265 video");
+        assert_eq!(video.pt, 97);
+        assert_eq!(video.codec, VideoCodec::H265);
+        assert_eq!(video.clock_rate, 90_000);
     }
 
     #[test]

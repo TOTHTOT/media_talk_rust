@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::{RtpReceiver, RtpRecvConfig, RtpSender, start_rtp_receiver};
 use ipcam_sip::sdp::{OfferMedias, parse_offer_all};
 use ipcam_sip::{SipClient, SipClientConfig, run_dialog_state_loop};
@@ -271,8 +271,7 @@ fn mic_params(offer: &OfferMedias) -> Option<ipcam_gst::AudioDest> {
     let (payload_type, codec) = ipcam_sip::negotiate::pick_audio(offer, audio_pred)?;
     Some(ipcam_gst::AudioDest {
         addr: SocketAddr::new(a.addr, a.port),
-        payload_type,
-        codec,
+        codec: AudioRtpCodec::new(payload_type, codec, codec.clock_rate()),
     })
 }
 
@@ -293,7 +292,7 @@ fn start_mic_sender(
         video_socket: None,
     }) {
         Ok(s) => {
-            info!(%dest.addr, dest.payload_type, "mic sender started");
+            info!(%dest.addr, pt = dest.codec.pt, "mic sender started");
             Some(s)
         }
         Err(e) => {
@@ -325,8 +324,8 @@ fn start_mic_sender(
 /// ```
 fn start_receiver(
     output_dir: &std::path::Path,
-    audio: Option<AudioCodec>,
-    video: Option<VideoCodec>,
+    audio: Option<AudioRtpCodec>,
+    video: Option<VideoRtpCodec>,
     ports: (u16, u16),
     sockets: &(ipcam_gst::SharedUdpSocket, ipcam_gst::SharedUdpSocket),
 ) -> Option<RtpReceiver> {
@@ -357,9 +356,8 @@ struct CallMedia {
     mic: bool,
     receiver: Option<RtpReceiver>,
     sender: Option<RtpSender>,
-    /// 接收端指纹: 只含编码. pt 不参与 — 接收器 udpsrc 不按 pt 过滤,
-    /// 端口是我们在 answer 里声明的固定值, 不会变
-    recv_fingerprint: (Option<AudioCodec>, Option<VideoCodec>),
+    /// 接收端指纹: 编码 + PT + clock. 动态 PT 变了也要重启接收器.
+    recv_fingerprint: (Option<AudioRtpCodec>, Option<VideoRtpCodec>),
     /// 回传指纹: (对端收音频地址, pt, 编码)
     send_fingerprint: Option<ipcam_gst::AudioDest>,
     /// 本机 RTP 接收端口 (音频, 视频): answer SDP 里声明的实际值
@@ -392,7 +390,7 @@ impl CallMedia {
         output_dir: PathBuf,
         local_ip: IpAddr,
         mic: bool,
-        recv_fingerprint: (Option<AudioCodec>, Option<VideoCodec>),
+        recv_fingerprint: (Option<AudioRtpCodec>, Option<VideoRtpCodec>),
         send_fingerprint: Option<ipcam_gst::AudioDest>,
         ports: (u16, u16),
         sockets: (ipcam_gst::SharedUdpSocket, ipcam_gst::SharedUdpSocket),
@@ -437,7 +435,10 @@ impl CallMedia {
             audio_pred,
             video_pred,
         );
-        let new_recv = (audio.map(|(_, c)| c), video.map(|(_, c, _)| c));
+        let new_recv = (
+            audio.map(|(pt, c)| AudioRtpCodec::new(pt, c, c.clock_rate())),
+            video.map(|(pt, c, _)| VideoRtpCodec::new(pt, c, 90_000)),
+        );
         if new_recv != self.recv_fingerprint {
             info!(old = ?self.recv_fingerprint, new = ?new_recv, "codec changed, restarting receiver");
             if let Some(r) = self.receiver.take() {
@@ -561,7 +562,10 @@ async fn process_call(
         output_dir,
         local_ip,
         mic,
-        (audio_pt.map(|(_, c)| c), video.map(|(_, c, _)| c)),
+        (
+            audio_pt.map(|(pt, c)| AudioRtpCodec::new(pt, c, c.clock_rate())),
+            video.map(|(pt, c, _)| VideoRtpCodec::new(pt, c, 90_000)),
+        ),
         mic_params(&offer),
         ports,
         (audio_sock, video_sock),

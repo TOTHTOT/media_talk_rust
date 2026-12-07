@@ -398,7 +398,7 @@ fn build_tracks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ipcam_core::AudioCodec;
+    use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
     use std::path::PathBuf;
 
     /// 文件源视频轨: 解码重编码后 3 秒内必须出 RTP 包
@@ -411,7 +411,7 @@ mod tests {
                 TrackSource::File(PathBuf::from("../../assets/oceans.mp4")),
                 RtpDest {
                     addr: "127.0.0.1:40002".parse().unwrap(),
-                    payload_type: 96,
+                    codec: VideoRtpCodec::new(96, VideoCodec::H264, 90_000),
                     max_width: Some(640),
                 },
             )),
@@ -425,6 +425,37 @@ mod tests {
         assert!(video > 0, "no video RTP packets emitted");
     }
 
+    /// H265 发送链: 板端优先 mpph265enc, 开发机 x265enc; 3 秒内必须出包.
+    #[test]
+    fn video_file_h265_track_emits_packets() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("rtph265pay").is_none()
+            || (gst::ElementFactory::find("mpph265enc").is_none()
+                && gst::ElementFactory::find("x265enc").is_none())
+        {
+            return;
+        }
+        let sender = start_rtp_sender(RtpSendConfig {
+            audio: None,
+            video: Some((
+                TrackSource::File(PathBuf::from("../../assets/oceans.mp4")),
+                RtpDest {
+                    addr: "127.0.0.1:40006".parse().unwrap(),
+                    codec: VideoRtpCodec::new(96, VideoCodec::H265, 90_000),
+                    max_width: Some(320),
+                },
+            )),
+            audio_socket: None,
+            video_socket: None,
+        })
+        .expect("h265 sender starts");
+        std::thread::sleep(Duration::from_secs(5));
+        let (video, _audio) = sender.packet_counts();
+        sender.stop();
+        assert!(video > 0, "no H265 RTP packets emitted");
+    }
+
     /// 双轨都来自同一文件: 两路都必须出包 (文件会被解码两次, 联调工具不做共享)
     #[test]
     fn av_file_tracks_emit_packets() {
@@ -435,15 +466,14 @@ mod tests {
                 file.clone(),
                 AudioDest {
                     addr: "127.0.0.1:40000".parse().unwrap(),
-                    payload_type: 8,
-                    codec: AudioCodec::G711A,
+                    codec: AudioRtpCodec::new(8, AudioCodec::G711A, 8_000),
                 },
             )),
             video: Some((
                 file,
                 RtpDest {
                     addr: "127.0.0.1:40002".parse().unwrap(),
-                    payload_type: 96,
+                    codec: VideoRtpCodec::new(96, VideoCodec::H264, 90_000),
                     max_width: Some(640),
                 },
             )),

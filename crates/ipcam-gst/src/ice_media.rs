@@ -3,16 +3,18 @@
 //!
 //! 链形 (分支按配置裁剪, 无消费者不建):
 //!   视频发: 源 → [解码] → 源支路(queue → videoconvert → videoscale →
-//!           capsfilter(I420 方像素) → x264enc) → rtph264pay(pt=协商值)
-//!           → nicesink(1)
-//!   视频收: nicesrc(1) → rtph264depay → h264parse → avdec_h264
-//!           → videoconvert → appsink(RGBA tap)
+//!           capsfilter(I420 方像素) → H264/H265 编码器) → rtph26xpay
+//!           (pt=协商值) → rtpbin.send_rtp_sink → funnel → nicesink(1)
+//!   视频收: nicesrc(1) → rtpbin.recv_rtp_sink → recv_rtp_src →
+//!           rtph264depay/rtph265depay → h264parse/h265parse →
+//!           avdec_h264/avdec_h265 → videoconvert → appsink(RGBA tap)
 //!   音频发: 音频源(Mic/File/Rtsp) → 源支路(queue → audioconvert →
 //!           audioresample) → capsfilter(48kHz/stereo) → opusenc →
-//!           rtpopuspay(pt=协商值) → nicesink(1)
-//!   音频收: nicesrc(1) → rtpopusdepay → opusdec → audioconvert
-//!           → audioresample → tee → [alsasink/autoaudiosink] 与/或
-//!           [S16LE appsink tap]
+//!           rtpopuspay(pt=协商值) → rtpbin.send_rtp_sink → funnel →
+//!           nicesink(1)
+//!   音频收: nicesrc(1) → rtpbin.recv_rtp_sink → recv_rtp_src →
+//!           rtpopusdepay → opusdec → audioconvert → audioresample →
+//!           tee → [alsasink/autoaudiosink] 与/或 [S16LE appsink tap]
 //!
 //! 上下文模型 (Task 3 实测结论): 本版 libnice 的 attach_recv 会把
 //! component 的全部 socket I/O (含 conncheck 回包) 路由到传入的
@@ -40,13 +42,14 @@ use tracing::info;
 
 use crate::rtp_send::{
     TrackKind, TrackSource, audio_source_branch, camera_src_name, file_uri, mic_src_name,
-    plug_device_source, plug_uri_source, video_source_branch,
+    plug_device_source, plug_uri_source, video_send_payloader_name, video_source_branch,
 };
 use crate::{
     AudioChunkSink, GstStreamError, RawAudioChunk, RawTaps, RawVideoFrame, VideoFrameSink,
     gstutil::{add_and_sync, disable_sink_async, leaky_queue, link_chain, make, static_pad},
 };
-use ipcam_ice::{IceAgent, sdp::VIDEO_PT};
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
+use ipcam_ice::IceAgent;
 
 /// component 号: 每路媒体独立 agent, 单 stream 固定 component 1 (音视频共用).
 const COMP: u32 = 1;
@@ -61,16 +64,15 @@ pub enum AudioRecv {
     TapOnly,
 }
 
-/// ICE 媒体链使用的 RTP payload type (SDP 协商产物).
+/// ICE 媒体链使用的 RTP 编码/PT (SDP 协商产物).
 ///
-/// 动态段 (96-127) 同一个 pt 在不同对端可以是不同编码, 所以不能在
-/// 媒体链里写死 Opus=111 / H264=96. 这是 SIP 协商层到 ICE 媒体层
-/// 的最小桥接类型; 更上层的 `NegotiatePicks`/`MediaPlan` 还带编码/
-/// fmtp/地址, 不适合直接塞进 GStreamer 管线配置.
+/// 动态段 (96-127) 同一个 pt 在不同对端可以是不同编码, 所以不能把
+/// `pt` 单独当编码用. `RtpCodec` 把编码身份和 pt 绑在一起; 普通 RTP
+/// 发送/接收也使用同一个类型.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IceCodecs {
-    pub audio_pt: u8,
-    pub video_pt: Option<u8>,
+    pub audio: AudioRtpCodec,
+    pub video: Option<VideoRtpCodec>,
 }
 
 /// ICE 媒体会话配置.
@@ -233,11 +235,25 @@ pub fn start_ice_media(cfg: &IceMediaConfig<'_>) -> Result<IceMediaHandle, GstSt
         }
     }
     if let Some(tap) = &cfg.taps.video {
-        let pt = cfg.codecs.video_pt.unwrap_or(VIDEO_PT);
-        build_video_recv_chain(&pipeline, tap.clone(), &recv_routes, video_session, pt)?;
+        let video = cfg.codecs.video.expect("video codec validated");
+        build_video_recv_chain(
+            &pipeline,
+            tap.clone(),
+            &recv_routes,
+            video_session,
+            video.pt,
+            video.codec,
+        )?;
     }
     if audio_recv_wanted(cfg) {
-        build_audio_recv_chain(&pipeline, cfg, &recv_routes, 0, cfg.codecs.audio_pt)?;
+        build_audio_recv_chain(
+            &pipeline,
+            cfg,
+            &recv_routes,
+            0,
+            cfg.codecs.audio.pt,
+            cfg.codecs.audio.codec,
+        )?;
     }
     if cfg.bundle {
         if (cfg.video_src.is_some() || cfg.audio_src.is_some())
@@ -300,7 +316,7 @@ pub fn start_ice_media(cfg: &IceMediaConfig<'_>) -> Result<IceMediaHandle, GstSt
     Ok(IceMediaHandle { pipeline, bytes })
 }
 
-/// rtpbin 的 PT→caps 映射: Opus 48k/2, H264 90k. 缺 clock-rate 时
+/// rtpbin 的 PT→caps 映射: Opus 48k/2, H264/H265 90k. 缺 clock-rate 时
 /// jitterbuffer 无法把 RTP 时间戳换算成 PTS.
 fn build_rtpbin(cfg: &IceMediaConfig<'_>) -> Result<gst::Element, GstStreamError> {
     let rtpbin = make("rtpbin")?;
@@ -310,15 +326,28 @@ fn build_rtpbin(cfg: &IceMediaConfig<'_>) -> Result<gst::Element, GstStreamError
         std::collections::HashMap::new();
     let video_session = if cfg.bundle { 0 } else { 1 };
     if audio_wanted(cfg) {
+        let audio = cfg.codecs.audio;
         maps.insert(
-            (0, cfg.codecs.audio_pt as u32),
-            rtp_caps("audio", cfg.codecs.audio_pt, 48000, "OPUS", Some(2)),
+            (0, audio.pt as u32),
+            rtp_caps(
+                "audio",
+                audio.pt,
+                audio.clock_rate,
+                audio.codec.rtpmap_name(),
+                Some(2),
+            ),
         );
     }
-    if let Some(pt) = cfg.codecs.video_pt.filter(|_| video_wanted(cfg)) {
+    if let Some(video) = cfg.codecs.video.filter(|_| video_wanted(cfg)) {
         maps.insert(
-            (video_session, pt as u32),
-            rtp_caps("video", pt, 90000, "H264", None),
+            (video_session, video.pt as u32),
+            rtp_caps(
+                "video",
+                video.pt,
+                video.clock_rate,
+                video_encoding_name(video.codec)?,
+                None,
+            ),
         );
     }
     rtpbin.connect("request-pt-map", false, move |values| {
@@ -336,6 +365,7 @@ fn rtp_caps(
     encoding: &str,
     channels: Option<i32>,
 ) -> gst::Caps {
+    let encoding = encoding.to_ascii_uppercase();
     let mut s = gst::Structure::builder("application/x-rtp")
         .field("media", media)
         .field("payload", pt as i32)
@@ -582,6 +612,23 @@ fn validate_ice_config(cfg: &IceMediaConfig<'_>, agents: IceAgents) -> Result<()
             "ice media: nothing to send or receive".into(),
         ));
     }
+    if video_wanted(cfg) {
+        let video = cfg.codecs.video.ok_or_else(|| {
+            GstStreamError::InvalidConfig("ice media: video codec missing".into())
+        })?;
+        if !matches!(video.codec, VideoCodec::H264 | VideoCodec::H265) {
+            return Err(GstStreamError::InvalidConfig(format!(
+                "ice media: unsupported video codec {:?}",
+                video.codec
+            )));
+        }
+    }
+    if audio_wanted(cfg) && cfg.codecs.audio.codec != AudioCodec::Opus {
+        return Err(GstStreamError::InvalidConfig(format!(
+            "ice media: unsupported audio codec {:?}",
+            cfg.codecs.audio.codec
+        )));
+    }
     if cfg.bundle {
         ensure_agent(
             video_wanted(cfg) || audio_wanted(cfg),
@@ -612,19 +659,22 @@ fn ensure_agent(wanted: bool, agent: Option<AgentPtr>, what: &str) -> Result<(),
     Ok(())
 }
 
-/// 视频接收解码链: rtpbin 动态 src → rtph264depay → h264parse →
-/// avdec_h264 → videoconvert → appsink(RGBA tap). depay 注册到
-/// (session, pt) 路由, 由 rtpbin pad-added 链接.
+/// 视频接收解码链: rtpbin 动态 src → rtph264depay/rtph265depay →
+/// h264parse/h265parse → avdec_h264/avdec_h265 → videoconvert →
+/// appsink(RGBA tap). depay 注册到 (session, pt) 路由, 由 rtpbin
+/// pad-added 链接.
 fn build_video_recv_chain(
     pipeline: &gst::Pipeline,
     tap: VideoFrameSink,
     routes: &Arc<parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
     session: u32,
     pt: u8,
+    codec: VideoCodec,
 ) -> Result<(), GstStreamError> {
-    let depay = make("rtph264depay")?;
-    let parse = make("h264parse")?;
-    let dec = make("avdec_h264")?;
+    let names = video_codec_names(codec)?;
+    let depay = make(names.depay)?;
+    let parse = make(names.parse)?;
+    let dec = make(names.decode)?;
     let conv = make("videoconvert")?;
     let sink = video_tap_appsink(tap);
     let refs = [&depay, &parse, &dec, &conv, &sink];
@@ -632,6 +682,37 @@ fn build_video_recv_chain(
     link_chain(&refs, "ice video receive")?;
     routes.lock().insert((session, pt as u32), depay);
     Ok(())
+}
+
+fn video_codec_names(codec: VideoCodec) -> Result<VideoCodecNames, GstStreamError> {
+    match codec {
+        VideoCodec::H264 => Ok(VideoCodecNames {
+            depay: "rtph264depay",
+            parse: "h264parse",
+            decode: "avdec_h264",
+            encoding: "H264",
+        }),
+        VideoCodec::H265 => Ok(VideoCodecNames {
+            depay: "rtph265depay",
+            parse: "h265parse",
+            decode: "avdec_h265",
+            encoding: "H265",
+        }),
+        other => Err(GstStreamError::InvalidConfig(format!(
+            "unsupported ICE video codec: {other:?}"
+        ))),
+    }
+}
+
+fn video_encoding_name(codec: VideoCodec) -> Result<&'static str, GstStreamError> {
+    Ok(video_codec_names(codec)?.encoding)
+}
+
+struct VideoCodecNames {
+    depay: &'static str,
+    parse: &'static str,
+    decode: &'static str,
+    encoding: &'static str,
 }
 
 /// 音频接收链: rtpbin 动态 src → rtpopusdepay → opusdec → audioconvert →
@@ -642,7 +723,13 @@ fn build_audio_recv_chain(
     routes: &Arc<parking_lot::Mutex<std::collections::HashMap<(u32, u32), gst::Element>>>,
     session: u32,
     pt: u8,
+    codec: AudioCodec,
 ) -> Result<(), GstStreamError> {
+    if codec != AudioCodec::Opus {
+        return Err(GstStreamError::InvalidConfig(format!(
+            "unsupported ICE audio codec: {codec:?}"
+        )));
+    }
     let depay = make("rtpopusdepay")?;
     let dec = make("opusdec")?;
     let conv = make("audioconvert")?;
@@ -686,7 +773,12 @@ fn build_video_send_branch(
     };
     info!(video_src = %source.label(), "ice media: video send branch");
     let max_width = cfg.max_width;
-    let pt = cfg.codecs.video_pt.unwrap_or(VIDEO_PT);
+    let video = cfg
+        .codecs
+        .video
+        .ok_or_else(|| GstStreamError::InvalidConfig("ice media: video codec missing".into()))?;
+    let pt = video.pt;
+    let codec = video.codec;
     let session = if cfg.bundle { 0 } else { 1 };
     let pipeline_cb = weak_pipeline(pipeline);
     let channels = send_channels.clone();
@@ -699,7 +791,7 @@ fn build_video_send_branch(
             .get(&session)
             .cloned()
             .ok_or_else(|| GstStreamError::Init("video send channel missing".into()))?;
-        link_video_send(&pipeline, &pad, channel, max_width, pt)
+        link_video_send(&pipeline, &pad, channel, max_width, pt, codec)
     };
     match source {
         TrackSource::File(path) => {
@@ -731,7 +823,14 @@ fn build_audio_send_branch(
         return Ok(());
     };
     info!(audio_src = %source.label(), "ice media: audio send branch");
-    let pt = cfg.codecs.audio_pt;
+    let audio = cfg.codecs.audio;
+    if audio.codec != AudioCodec::Opus {
+        return Err(GstStreamError::InvalidConfig(format!(
+            "unsupported ICE audio codec: {:?}",
+            audio.codec
+        )));
+    }
+    let pt = audio.pt;
     let pipeline_cb = weak_pipeline(pipeline);
     let channels = send_channels.clone();
     let on_pad = move |pad: gst::Pad| {
@@ -840,7 +939,8 @@ fn link_tee_optional(
 /// * `raw_pad`: 源解码出的裸流 pad
 /// * `agent`: 共享 NiceAgent 指针
 /// * `max_width`: 发送限宽, 0 = 不限
-/// * `pt`: 协商出的 H264 payload type
+/// * `pt`: 协商出的视频 payload type
+/// * `codec`: H264/H265; 决定 encoder/parser/payloader
 /// * `bytes`: 字节计数器 (probe 挂 nicesink sink pad, 记 tx)
 ///
 /// returns: Result<(), GstStreamError>
@@ -856,12 +956,18 @@ fn link_video_send(
     channel: SendChannel,
     max_width: u32,
     pt: u8,
+    codec: VideoCodec,
 ) -> Result<(), GstStreamError> {
     let capacity = (max_width > 0).then_some(max_width);
-    let mut chain = video_source_branch(capacity)?;
-    let pay = make("rtph264pay")?;
+    let mut chain = video_source_branch(codec, capacity)?;
+    let pay_name = video_send_payloader_name(codec).ok_or_else(|| {
+        GstStreamError::InvalidConfig(format!("unsupported ICE video codec: {codec:?}"))
+    })?;
+    let pay = make(pay_name)?;
     pay.set_property("pt", pt as u32);
-    pay.set_property("config-interval", 1i32);
+    if pay.find_property("config-interval").is_some() {
+        pay.set_property("config-interval", 1i32);
+    }
     chain.push(pay);
     plug_chain(pipeline, raw_pad, &chain, "ice video send")?;
     link_send_input(&chain, &channel, "ice video")?;
@@ -970,13 +1076,21 @@ fn agent_object(p: *mut c_void) -> glib::Object {
 /// src pad (接收方向), 供 UI 状态行取快照.
 fn install_byte_probe(pad: &gst::Pad, bytes: &Arc<AtomicBytes>, is_tx: bool) {
     let bytes = bytes.clone();
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
-        if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_pad, info| {
+            let n = match info.data.as_ref() {
+                Some(gst::PadProbeData::Buffer(buffer)) => buffer.size() as u64,
+                Some(gst::PadProbeData::BufferList(list)) => {
+                    list.iter().map(|b| b.size() as u64).sum()
+                }
+                _ => 0,
+            };
             let counter = if is_tx { &bytes.tx } else { &bytes.rx };
-            counter.fetch_add(buffer.size() as u64, Ordering::Relaxed);
-        }
-        gst::PadProbeReturn::Ok
-    });
+            counter.fetch_add(n, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        },
+    );
 }
 
 /// 公共尾巴 (与 rtp_send/chain.rs 的 add_link_and_plug 同序): 元件入管线
@@ -1435,8 +1549,8 @@ mod tests {
             audio_src: None,
             audio_recv: AudioRecv::Disabled,
             codecs: IceCodecs {
-                audio_pt: 111,
-                video_pt: Some(96),
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H264, 90_000)),
             },
             max_width: 0,
             audio_rtcp_mux: true,
@@ -1484,6 +1598,95 @@ mod tests {
         media.stop();
     }
 
+    /// H265 接收: rtpbin + rtph265depay/h265parse/avdec_h265 的 ICE 路径.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_ice_media_receives_h265_through_rtpbin() {
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+            || gst::ElementFactory::find("rtph265pay").is_none()
+        {
+            tracing::warn!("H265 ICE elements missing, skipping test");
+            return;
+        }
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 2,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 2,
+        }) else {
+            return;
+        };
+
+        let frames = Arc::new(AtomicU64::new(0));
+        let tap: VideoFrameSink = {
+            let frames = frames.clone();
+            Arc::new(parking_lot::Mutex::new(move |_f: RawVideoFrame| {
+                frames.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: None,
+            video_src: None,
+            audio_src: None,
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H265, 90_000)),
+            },
+            max_width: 0,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: false,
+            bundle: false,
+            taps: RawTaps {
+                video: Some(tap),
+                audio: None,
+            },
+        })
+        .expect("h265 ice media starts");
+
+        b.attach_recv_on(2, |_| {}).await.unwrap();
+        let sender = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 \
+             ! x265enc tune=zerolatency ! h265parse ! rtph265pay name=pay pt=96",
+        )
+        .expect("sender parses")
+        .downcast::<gst::Pipeline>()
+        .expect("sender pipeline");
+        let pay = sender.by_name("pay").expect("pay");
+        let sink = make_nice_sink(AgentPtr(b.raw_agent()), COMP).unwrap();
+        sender.add(&sink).unwrap();
+        pay.link(&sink).unwrap();
+        sender.set_state(gst::State::Playing).unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while frames.load(Ordering::Relaxed) <= 5 {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no H265 decoded frames through ICE rtpbin");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        sender.set_state(gst::State::Null).ok();
+        media.stop();
+    }
+
     /// 生产发送链的 SR: A 的 rtpbin send session 输出 RTP+RTCP, 经
     /// funnel 进 nicesink(1); B 裸收必须同时看到 PT=96 的 RTP 和 PT=200
     /// 的 RTCP SR.
@@ -1522,8 +1725,8 @@ mod tests {
             audio_src: None,
             audio_recv: AudioRecv::Disabled,
             codecs: IceCodecs {
-                audio_pt: 111,
-                video_pt: Some(96),
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H264, 90_000)),
             },
             max_width: 320,
             audio_rtcp_mux: true,
@@ -1579,6 +1782,102 @@ mod tests {
         media.stop();
     }
 
+    /// H265 ICE 发送: 板端 mpph265enc / 开发机 x265enc + rtph265pay,
+    /// 经 rtpbin send session + funnel 出 RTP/SR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_ice_media_sends_h265_with_sr() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("nicesrc").is_none()
+            || gst::ElementFactory::find("nicesink").is_none()
+            || gst::ElementFactory::find("rtpbin").is_none()
+            || gst::ElementFactory::find("rtph265pay").is_none()
+            || (gst::ElementFactory::find("mpph265enc").is_none()
+                && gst::ElementFactory::find("x265enc").is_none())
+        {
+            tracing::warn!("H265 ICE send elements missing, skipping test");
+            return;
+        }
+        let file = std::path::PathBuf::from("../../assets/oceans.mp4");
+        let Ok(a) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: true,
+            components: 1,
+        }) else {
+            return;
+        };
+        let Ok(b) = IceAgent::new(IceConfig {
+            stun: None,
+            controlling: false,
+            components: 1,
+        }) else {
+            return;
+        };
+
+        let media = start_ice_media(&IceMediaConfig {
+            video_agent: Some(&a),
+            audio_agent: None,
+            video_src: Some(TrackSource::File(file)),
+            audio_src: None,
+            audio_recv: AudioRecv::Disabled,
+            codecs: IceCodecs {
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H265, 90_000)),
+            },
+            max_width: 320,
+            audio_rtcp_mux: true,
+            video_rtcp_mux: true,
+            bundle: false,
+            taps: RawTaps {
+                video: None,
+                audio: None,
+            },
+        })
+        .expect("H265 ice media starts");
+
+        let got = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let got_cb = got.clone();
+        b.attach_recv(move |data| {
+            got_cb.lock().push(data.to_vec());
+        })
+        .await
+        .unwrap();
+
+        let (a_blob, b_blob) = tokio::join!(a.local_blob(), b.local_blob());
+        let (a_blob, b_blob) = (a_blob.unwrap(), b_blob.unwrap());
+        let (ra, rb) = tokio::join!(a.add_remote(&b_blob), b.add_remote(&a_blob));
+        ra.unwrap();
+        rb.unwrap();
+        wait_connected(&a).await;
+        wait_connected(&b).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let (rtp, sr) = {
+                let packets = got.lock();
+                (
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && (p[1] & 0x7f) == 96)
+                        .count(),
+                    packets
+                        .iter()
+                        .filter(|p| p.len() >= 2 && p[1] == 200)
+                        .count(),
+                )
+            };
+            if rtp > 5 && sr > 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("no H265 RTP/SR received: rtp={rtp} sr={sr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        media.stop();
+    }
+
     /// 对端 RTCP PLI → 同一 rtpbin session 的 send 侧 → x264enc 立即出
     /// 关键帧. B 先收 RTP 拿 A 的 SSRC, 再发 PLI, 断言随后的包里有 IDR.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1615,8 +1914,8 @@ mod tests {
             audio_src: None,
             audio_recv: AudioRecv::Disabled,
             codecs: IceCodecs {
-                audio_pt: 111,
-                video_pt: Some(96),
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H264, 90_000)),
             },
             max_width: 320,
             audio_rtcp_mux: true,
@@ -1733,8 +2032,8 @@ mod tests {
             audio_src: Some(TrackSource::File(file)),
             audio_recv: AudioRecv::Disabled,
             codecs: IceCodecs {
-                audio_pt: 111,
-                video_pt: Some(96),
+                audio: AudioRtpCodec::new(111, AudioCodec::Opus, 48_000),
+                video: Some(VideoRtpCodec::new(96, VideoCodec::H264, 90_000)),
             },
             max_width: 320,
             audio_rtcp_mux: true,

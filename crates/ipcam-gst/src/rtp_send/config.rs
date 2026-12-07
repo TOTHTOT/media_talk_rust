@@ -2,15 +2,16 @@
 
 use std::net::SocketAddr;
 
-use ipcam_core::AudioCodec;
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoRtpCodec};
 
 use super::source::TrackSource;
 
-/// 一路媒体的发送目标: 对端收包地址 + 对端 answer 里协商出的 pt
+/// 一路媒体的发送目标: 对端收包地址 + 对端 answer 里协商出的编码/PT.
 #[derive(Debug, Clone, Copy)]
 pub struct RtpDest {
     pub addr: SocketAddr,
-    pub payload_type: u8,
+    /// answer 选中的视频编码与 payload type.
+    pub codec: VideoRtpCodec,
     /// 对端解码能力的限宽: Some(w) 时源超宽会降采样到 w 以内
     /// (保持宽高比), None = 不限制 (不插 videoscale/capsfilter).
     /// 门口机给 Some(640), 能力未知的对端先按 640 保守发
@@ -26,14 +27,13 @@ pub fn sendable_audio_codec(name: &str) -> Option<AudioCodec> {
     }
 }
 
-/// 音频路的发送目标: 地址 + pt + answer 协商出的编码.
+/// 音频路的发送目标: 地址 + answer 协商出的编码/PT.
 /// 编码必须取 answer 里的值 -- 对端收窄到 PCMU 我们还发 PCMA,
 /// 就是标签和内容都对不上的错包 (RFC 3264)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioDest {
     pub addr: SocketAddr,
-    pub payload_type: u8,
-    pub codec: AudioCodec,
+    pub codec: AudioRtpCodec,
 }
 
 #[derive(Debug, Clone)]

@@ -6,19 +6,18 @@
 
 use std::net::SocketAddr;
 
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::AudioDest;
 use ipcam_sip::negotiate;
 use ipcam_sip::sdp::{OfferMedias, PeerMedia};
 
-/// 视频发送目标: 对端收视频地址, pt, 编码, 限宽.
+/// 视频发送目标: 对端收视频地址、编码/PT、限宽.
 /// 限宽 = min(本端配置, 对端 fmtp 声明的解码上限), 只收紧不放宽.
-/// 参与 fingerprint 比对: 编码/限宽变了才重启发送链.
+/// 参与 fingerprint 比对: 编码/PT/限宽变了才重启发送链.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoDest {
     pub addr: SocketAddr,
-    pub payload_type: u8,
-    pub codec: VideoCodec,
+    pub codec: VideoRtpCodec,
     pub max_width: Option<u32>,
 }
 
@@ -27,12 +26,12 @@ pub struct VideoDest {
 /// 主叫侧从 answer 直接收窄构造 (见 start_outgoing)
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlan {
-    /// 接收指纹: (音频编码, 视频编码). pt 不参与 — udpsrc 不按 pt
-    /// 过滤, 端口是我们在 answer 里声明的固定值, 不会变
-    pub recv: (Option<AudioCodec>, Option<VideoCodec>),
-    /// 音频发送目标/指纹: 对端收音频地址/pt/编码
+    /// 接收指纹: (音频编码/PT, 视频编码/PT). PT 参与比对, 因为动态段
+    /// 同一个编码在不同 offer 里可能换成另一个 PT.
+    pub recv: (Option<AudioRtpCodec>, Option<VideoRtpCodec>),
+    /// 音频发送目标/指纹: 对端收音频地址/编码/PT
     pub send_audio: Option<AudioDest>,
-    /// 视频发送目标/指纹: 对端收视频地址/pt/编码/限宽
+    /// 视频发送目标/指纹: 对端收视频地址/编码/PT/限宽
     pub send_video: Option<VideoDest>,
 }
 
@@ -54,23 +53,22 @@ pub struct MediaPlan {
 /// ```
 pub(crate) fn plan_from_offer(offer: &OfferMedias, cfg_max_width: u32) -> MediaPlan {
     let (audio, video) = negotiate::picks(offer, audio_pred, video_pred);
-    let recv = (audio.map(|(_, c)| c), video.as_ref().map(|(_, c, _)| *c));
+    let recv = (
+        audio.map(|(pt, codec)| AudioRtpCodec::new(pt, codec, codec.clock_rate())),
+        video
+            .as_ref()
+            .map(|(pt, codec, _)| VideoRtpCodec::new(*pt, *codec, 90_000)),
+    );
     let send_audio = audio.and_then(|(pt, codec)| {
         offer.audio.as_ref().map(|a| AudioDest {
             addr: SocketAddr::new(a.addr, a.port),
-            payload_type: pt,
-            codec,
+            codec: AudioRtpCodec::new(pt, codec, codec.clock_rate()),
         })
     });
     let send_video = video.and_then(|(pt, codec, fmtp)| {
-        // 发送链只有 H264; H265 只收不发, answer 走 recvonly.
-        if codec != VideoCodec::H264 {
-            return None;
-        }
         offer.video.as_ref().map(|v| VideoDest {
             addr: SocketAddr::new(v.addr, v.port),
-            payload_type: pt,
-            codec,
+            codec: VideoRtpCodec::new(pt, codec, 90_000),
             max_width: ipcam_sip::sdp::clamp_max_width(
                 (cfg_max_width > 0).then_some(cfg_max_width),
                 fmtp.as_deref(),
@@ -92,8 +90,8 @@ pub(crate) fn audio_pred(name: &str) -> Option<AudioCodec> {
 
 /// 可收视频谓词: H264/H265.
 ///
-/// 接收链两种都支持 (rtph265depay/h265parse/avdec_h265); 但发送链只有
-/// H264。`plan_from_offer` 只对 H264 生成发送目标, H265 走 recvonly。
+/// 接收链两种都支持 (rtph265depay/h265parse/avdec_h265); 发送链也有
+/// H264/H265 编码器. `plan_from_offer` 对两种都会生成发送目标.
 pub(crate) fn video_pred(name: &str) -> Option<VideoCodec> {
     match VideoCodec::from_name(name) {
         vc @ (VideoCodec::H264 | VideoCodec::H265) => Some(vc),
@@ -106,8 +104,7 @@ pub(crate) fn video_pred(name: &str) -> Option<VideoCodec> {
 pub(crate) fn peer_audio_send_params(peer: &PeerMedia) -> Option<AudioDest> {
     ipcam_gst::sendable_audio_codec(&peer.codec).map(|codec| AudioDest {
         addr: peer.addr,
-        payload_type: peer.payload_type,
-        codec,
+        codec: AudioRtpCodec::new(peer.payload_type, codec, codec.clock_rate()),
     })
 }
 
@@ -133,8 +130,7 @@ pub(crate) fn peer_video_send_params(peer: &PeerMedia, cfg_max_width: u32) -> Op
         VideoCodec::Unknown => None,
         _ => Some(VideoDest {
             addr: peer.addr,
-            payload_type: peer.payload_type,
-            codec,
+            codec: VideoRtpCodec::new(peer.payload_type, codec, 90_000),
             max_width: ipcam_sip::sdp::clamp_max_width(
                 (cfg_max_width > 0).then_some(cfg_max_width),
                 peer.fmtp.as_deref(),
@@ -191,9 +187,9 @@ mod tests {
         assert_eq!(negotiate::pick_audio(&offer, audio_pred), None);
     }
 
-    /// 视频跳过 VP8/H265 选 H264; H265-only 仍选中但只收不发
+    /// 视频跳过 VP8, 优先 H264; H265-only 也生成发送目标.
     #[test]
-    fn pick_video_prefers_h264_and_keeps_h265_receive_only() {
+    fn pick_video_prefers_h264_and_supports_h265() {
         let offer = OfferMedias {
             audio: None,
             video: Some(offer_media(&[(96, "VP8"), (97, "H264")])),
@@ -201,8 +197,7 @@ mod tests {
         let picked = negotiate::pick_video(&offer, video_pred);
         assert!(matches!(picked, Some((97, VideoCodec::H264, None))));
 
-        // H265 排在 H264 前面时仍优先选 H264: 本端只能发 H264,
-        // 选 H265 会退化成 recvonly.
+        // H265 排在 H264 前面时仍优先选 H264: 兼容性更好.
         let offer = OfferMedias {
             audio: None,
             video: Some(offer_media(&[(96, "H265"), (97, "H264")])),
@@ -210,7 +205,7 @@ mod tests {
         let picked = negotiate::pick_video(&offer, video_pred);
         assert!(matches!(picked, Some((97, VideoCodec::H264, None))));
 
-        // H265-only: 接收支持, 发送链没有 H265, plan 不应生成发送目标.
+        // H265-only: 接收/发送都支持, plan 生成 H265 发送目标.
         let offer = OfferMedias {
             audio: None,
             video: Some(offer_media(&[(96, "H265")])),
@@ -218,8 +213,14 @@ mod tests {
         let picked = negotiate::pick_video(&offer, video_pred);
         assert!(matches!(picked, Some((96, VideoCodec::H265, None))));
         let plan = plan_from_offer(&offer, 640);
-        assert_eq!(plan.recv, (None, Some(VideoCodec::H265)));
-        assert_eq!(plan.send_video, None);
+        assert_eq!(
+            plan.recv,
+            (None, Some(VideoRtpCodec::new(96, VideoCodec::H265, 90_000)))
+        );
+        assert_eq!(
+            plan.send_video.map(|v| v.codec),
+            Some(VideoRtpCodec::new(96, VideoCodec::H265, 90_000))
+        );
 
         let offer = OfferMedias {
             audio: None,
@@ -236,13 +237,15 @@ mod tests {
             video: None,
         };
         let plan = plan_from_offer(&offer, 640);
-        assert_eq!(plan.recv, (Some(AudioCodec::G711A), None));
+        assert_eq!(
+            plan.recv,
+            (Some(AudioRtpCodec::new(8, AudioCodec::G711A, 8_000)), None)
+        );
         assert_eq!(
             plan.send_audio,
             Some(AudioDest {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5000),
-                payload_type: 8,
-                codec: AudioCodec::G711A,
+                codec: AudioRtpCodec::new(8, AudioCodec::G711A, 8_000),
             })
         );
         assert_eq!(plan.send_video, None);
@@ -258,13 +261,15 @@ mod tests {
         };
         // 对端没写 fmtp → 限宽用配置值
         let plan = plan_from_offer(&offer, 640);
-        assert_eq!(plan.recv, (None, Some(VideoCodec::H264)));
+        assert_eq!(
+            plan.recv,
+            (None, Some(VideoRtpCodec::new(97, VideoCodec::H264, 90_000)))
+        );
         assert_eq!(
             plan.send_video,
             Some(VideoDest {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 5000),
-                payload_type: 97,
-                codec: VideoCodec::H264,
+                codec: VideoRtpCodec::new(97, VideoCodec::H264, 90_000),
                 max_width: Some(640),
             })
         );

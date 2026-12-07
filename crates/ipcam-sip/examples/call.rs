@@ -10,7 +10,7 @@
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use ipcam_core::VideoCodec;
+use ipcam_core::{AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::TrackSource;
 use ipcam_sip::sdp::{PT_PCMA, PT_PCMU, build_av_offer, parse_answer_all};
 use ipcam_sip::{SipClient, SipClientConfig, run_dialog_state_loop};
@@ -229,8 +229,6 @@ async fn call_until_hangup(
         path: None,
         playback: true,
         sip: Some(ipcam_gst::SipRecvConfig {
-            audio_pt: peers.audio.as_ref().map(|p| p.payload_type).unwrap_or(0),
-            video_pt: peers.video.as_ref().map(|p| p.payload_type).unwrap_or(96),
             audio_rtcp_socket: peers.audio.as_ref().map(|_| audio_rtcp_sock),
             video_rtcp_socket: peers.video.as_ref().map(|_| video_rtcp_sock),
             audio_rtcp_mux: peers.audio.as_ref().is_some_and(|p| p.transport.rtcp_mux),
@@ -241,15 +239,22 @@ async fn call_until_hangup(
         }),
         video_tap: None,
         tap_max_width: None,
-        audio: peers
-            .audio
-            .as_ref()
-            .and_then(|p| ipcam_gst::sendable_audio_codec(&p.codec).map(|c| (audio_port, c))),
+        audio: peers.audio.as_ref().and_then(|p| {
+            ipcam_gst::sendable_audio_codec(&p.codec).map(|codec| {
+                (
+                    audio_port,
+                    AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()),
+                )
+            })
+        }),
         video: peers
             .video
             .as_ref()
             .and_then(|p| match VideoCodec::from_name(&p.codec) {
-                c @ (VideoCodec::H264 | VideoCodec::H265) => Some((video_port, c)),
+                codec @ (VideoCodec::H264 | VideoCodec::H265) => Some((
+                    video_port,
+                    VideoRtpCodec::new(p.payload_type, codec, 90_000),
+                )),
                 _ => None,
             }),
         audio_socket: peers.audio.as_ref().map(|_| audio_sock.clone()),
@@ -272,8 +277,7 @@ async fn call_until_hangup(
             ipcam_gst::sendable_audio_codec(&p.codec)
                 .map(|codec| ipcam_gst::AudioDest {
                     addr: p.addr,
-                    payload_type: p.payload_type,
-                    codec,
+                    codec: AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()),
                 })
                 .or_else(|| {
                     warn!(codec = %p.codec, "answer picked an audio codec we cannot send, skip audio");
@@ -284,11 +288,12 @@ async fn call_until_hangup(
         Some(ipcam_gst::start_rtp_sender(ipcam_gst::RtpSendConfig {
             audio: audio.map(|d| (audio_src.clone(), d)),
             video: peers.video.map(|p| {
+                let codec = VideoCodec::from_name(&p.codec);
                 (
                     video_src.clone(),
                     ipcam_gst::RtpDest {
                         addr: p.addr,
-                        payload_type: p.payload_type,
+                        codec: VideoRtpCodec::new(p.payload_type, codec, 90_000),
                         // 0 = 配置不限宽; 再按对端 answer fmtp 声明的解码
                         // 上限收紧 (只收不放), 门口机按 640 保守发
                         max_width: ipcam_sip::sdp::clamp_max_width(

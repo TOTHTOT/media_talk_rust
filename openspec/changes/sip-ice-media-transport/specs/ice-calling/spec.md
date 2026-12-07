@@ -2,7 +2,7 @@
 
 ### Requirement: 媒体经 nicesink / nicesrc 收发
 
-媒体 SHALL 经 ICE 选定通路收发: 发送走 nicesink, 接收走 nicesrc. 非 BUNDLE 时每路媒体 MUST 使用独立 agent/stream；BUNDLE 时所有 m-line SHALL 共用一个 agent/stream。RTP SHALL 使用 component 1；RTCP SHALL 在 `a=rtcp-mux` 时使用 component 1，非 mux 时使用 component 2。视频 SHALL 为 H264，音频 SHALL 为 Opus 48kHz 双通道（当前媒体链能力）；PT 与 clock-rate MUST 按 SDP 协商结果设置，MUST NOT 写死 96/111。
+媒体 SHALL 经 ICE 选定通路收发: 发送走 nicesink, 接收走 nicesrc. 非 BUNDLE 时每路媒体 MUST 使用独立 agent/stream；BUNDLE 时所有 m-line SHALL 共用一个 agent/stream。RTP SHALL 使用 component 1；RTCP SHALL 在 `a=rtcp-mux` 时使用 component 1，非 mux 时使用 component 2。视频 SHALL 为 H264/H265，音频 SHALL 为 Opus 48kHz 双通道（当前媒体链能力）；PT 与 clock-rate MUST 按 SDP 协商结果设置，MUST NOT 写死 96/111。
 
 #### Scenario: 连通后双向收发
 - **WHEN** ICE 状态可达且两端媒体管线已启动

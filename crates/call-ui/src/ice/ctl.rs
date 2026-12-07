@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::Result;
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::{
     IceCodecs, IceMediaConfig, IceMediaHandle, RawTaps, VideoFrameSink, start_ice_media,
 };
@@ -358,8 +359,8 @@ fn begin_ice_media(
         audio_src: sources.audio_src.clone(),
         audio_recv,
         codecs: IceCodecs {
-            audio_pt: AUDIO_PT,
-            video_pt: Some(VIDEO_PT),
+            audio: AudioRtpCodec::new(AUDIO_PT, AudioCodec::Opus, 48_000),
+            video: Some(VideoRtpCodec::new(VIDEO_PT, VideoCodec::H264, 90_000)),
         },
         max_width: sources.max_width,
         audio_rtcp_mux: true,

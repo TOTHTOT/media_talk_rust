@@ -42,7 +42,7 @@
   - 不引入 DTLS/SRTP；当前是明文 RTP/ICE。
   - 不改 SIP 注册状态机、不改注册身份热重载。
   - 不重做通话 UI；只补状态/统计/错误提示。
-  - NACK/RTX 本期不做；TURN 本期不做；编解码只支持 Opus/H264，PCMU/PCMA/H265 另开范围。
+  - NACK/RTX 本期不做；TURN 本期不做；编解码只支持 Opus + H264/H265，PCMU/PCMA 另开范围。
 
 ## Decisions (2026-12-04)
 
@@ -52,7 +52,7 @@
 - TURN：本期不做，后置。
 - 发送侧 RTCP SR：必须。
 - 门口机只走 SIP；ICE 只用于手机通话。
-- 编解码：门口机 SIP 走 PCMU/H264；ICE 本期只支持 Opus/H264；ICE 的 PCMU 后续再评估。
+- 编解码：门口机 SIP 走 PCMU/H264；ICE 本期只支持 Opus + H264/H265；ICE 的 PCMU 后续再评估。
 
 ## Capabilities
 
@@ -82,4 +82,4 @@
   - `rtpbin` 的 mux 接收是隐式行为，必须用回归测试钉住。
   - 空 `recv_rtcp_sink` 会产生 `Got data flow before segment event`，需要补 segment 或安静源。
   - GStreamer 1.24.13 与开发机 1.28.6 行为可能不同，板上必须复核。
-  - 编解码矩阵：本期只支持 Opus/H264；客户设备若有 PCMU/H265 需另开范围。
+  - 编解码矩阵：本期只支持 Opus + H264/H265；客户设备若有 PCMU 需另开范围。

@@ -16,7 +16,7 @@ mod plan;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::{
     AudioDest, RtpDest, RtpReceiver, RtpRecvConfig, RtpSendConfig, RtpSender, TrackSource,
     VideoFrameSink, start_rtp_receiver, start_rtp_sender,
@@ -275,8 +275,8 @@ pub fn reinvite_answer(
 fn start_receiver(
     tap: VideoFrameSink,
     ports: RtpPorts,
-    audio: Option<AudioCodec>,
-    video: Option<VideoCodec>,
+    audio: Option<AudioRtpCodec>,
+    video: Option<VideoRtpCodec>,
     sockets: &RecvSockets,
     max_width: u32,
     audio_rtcp_mux: bool,
@@ -287,12 +287,8 @@ fn start_receiver(
         // RtpRecvConfig 要求至少一路媒体, 无媒体可收就不起管线
         return None;
     }
-    // SIP 通话走 rtpbin: jitterbuffer + RTCP SR 把两路 PTS 对齐. 音频
-    // payload type 用 G.711 静态值, 视频用本端 offer 固定的 96; ICE 路径
-    // 另有 IceCodecs, 不走这里.
+    // SIP 通话走 rtpbin: jitterbuffer + RTCP SR 把两路 PTS 对齐.
     let sip = Some(ipcam_gst::SipRecvConfig {
-        audio_pt: audio.and_then(|c| c.static_pt()).unwrap_or(0),
-        video_pt: 96,
         audio_rtcp_socket: audio.map(|_| sockets.audio_rtcp.clone()),
         video_rtcp_socket: video.map(|_| sockets.video_rtcp.clone()),
         audio_rtcp_mux,
@@ -349,17 +345,17 @@ fn start_sender(
     video: Option<VideoDest>,
     sockets: &RecvSockets,
 ) -> Option<RtpSender> {
-    let video = video.and_then(|dest| match dest.codec {
-        VideoCodec::H264 => Some((
+    let video = video.and_then(|dest| match dest.codec.codec {
+        VideoCodec::H264 | VideoCodec::H265 => Some((
             video_src.clone(),
             RtpDest {
                 addr: dest.addr,
-                payload_type: dest.payload_type,
+                codec: dest.codec,
                 max_width: dest.max_width,
             },
         )),
         other => {
-            warn!(codec = ?other, "video send chain is H264 only, receive only for video");
+            warn!(codec = ?other, "no video encoder for negotiated codec, receive only for video");
             None
         }
     });
@@ -454,12 +450,17 @@ pub fn start_outgoing(
     tap: &VideoFrameSink,
 ) -> Option<CallMedia> {
     // 收端编码: answer 收窄成什么就收什么, 不支持的那路不收
-    let recv_audio = peers.audio.as_ref().and_then(|p| audio_pred(&p.codec));
+    let recv_audio = peers.audio.as_ref().and_then(|p| {
+        audio_pred(&p.codec)
+            .map(|codec| AudioRtpCodec::new(p.payload_type, codec, codec.clock_rate()))
+    });
     let recv_video = peers.video.as_ref().and_then(|p| {
-        video_pred(&p.codec).or_else(|| {
-            warn!(codec = %p.codec, "answer picked a video codec we cannot receive");
-            None
-        })
+        video_pred(&p.codec)
+            .map(|codec| VideoRtpCodec::new(p.payload_type, codec, 90_000))
+            .or_else(|| {
+                warn!(codec = %p.codec, "answer picked a video codec we cannot receive");
+                None
+            })
     });
     // 发端参数: answer 选中的 codec 必须在白名单, 否则跳过该路
     let send_audio = peers

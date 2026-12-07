@@ -10,7 +10,7 @@
 
 - **普通 RTP（SIP-only 对端，例如门口机 1002）**：offer/answer 默认非
   mux，接收侧按需用 `rtpbin`，发送侧仍是直发；1002 只收不发。
-- **ICE（手机/桌面）**：Opus + H264，component 2 承载非 mux RTCP，收发
+- **ICE（手机/桌面）**：Opus + H264/H265，component 2 承载非 mux RTCP，收发
   共用一个 `rtpbin`，发送侧产生 RTCP SR，对端 PLI 可回到编码器。
 - **真 BUNDLE**：当前实现的是“对端 offer 满足条件时，以 BUNDLE answer
   接听”。主叫侧仍默认不提 BUNDLE。
@@ -23,12 +23,12 @@ RTCP 统计面板、板端 1.24.13 最终验收。
 | 决策 | 落地方式 | 源码位置 |
 | --- | --- | --- |
 | 主叫默认非 mux | `prepare(..., audio_rtcp_mux=false, video_rtcp_mux=false)`，offer 写 `a=rtcp` | `crates/call-ui/src/session/outgoing.rs:94` |
-| answer 镜像 offer | `a=rtcp-mux` 按 m-line 回写，非 mux 回写本端 `a=rtcp` | `crates/call-ui/src/session/ice.rs:413` |
-| 非 mux ICE 用 component 2 | `components = 2`，`nicesrc(2)`/`nicesink(2)` | `crates/ipcam-ice/src/agent.rs:632`、`crates/ipcam-gst/src/ice_media.rs:353` |
-| 不自己拆 RTP/RTCP | 混流直接进 `rtpbin.recv_rtp_sink`，由 `rtpsession` 分流 | `crates/ipcam-gst/src/rtp_recv/receiver.rs:179`、`crates/ipcam-gst/src/ice_media.rs:305` |
-| 发送 SR 必须 | `send_rtcp_src` 接通用 `funnel`，不使用 `rtpfunnel` 合 RTCP | `crates/ipcam-gst/src/ice_media.rs:419` |
+| answer 镜像 offer | `a=rtcp-mux` 按 m-line 回写，非 mux 回写本端 `a=rtcp` | `crates/call-ui/src/session/ice.rs:447` |
+| 非 mux ICE 用 component 2 | `components = 2`，`nicesrc(2)`/`nicesink(2)` | `crates/ipcam-ice/src/agent.rs:632`、`crates/ipcam-gst/src/ice_media.rs:383` |
+| 不自己拆 RTP/RTCP | 混流直接进 `rtpbin.recv_rtp_sink`，由 `rtpsession` 分流 | `crates/ipcam-gst/src/rtp_recv/receiver.rs:179`、`crates/ipcam-gst/src/ice_media.rs:321` |
+| 发送 SR 必须 | `send_rtcp_src` 接通用 `funnel`，不使用 `rtpfunnel` 合 RTCP | `crates/ipcam-gst/src/ice_media.rs:449` |
 | 门禁 1002 | SIP-only，recvonly，不启动发送器；不向门口机发音频/视频 | `crates/ipcam-sip/examples/call.rs:231` |
-| 真 BUNDLE | 单 agent/5-tuple、单 `rtpbin` session、发送 `rtpfunnel` | `crates/ipcam-gst/src/ice_media.rs:172` |
+| 真 BUNDLE | 单 agent/5-tuple、单 `rtpbin` session、发送 `rtpfunnel` | `crates/ipcam-gst/src/ice_media.rs:174` |
 
 ## 3. 模块分工
 
@@ -36,10 +36,10 @@ RTCP 统计面板、板端 1.24.13 最终验收。
 | --- | --- | --- |
 | `ipcam-ice` | ICE agent、component 2 候选/端点、按 component 发送与接收 | `crates/ipcam-ice/src/sdp.rs:185`、`crates/ipcam-ice/src/agent.rs:614` |
 | `ipcam-sip` | 标准 SDP 解析/生成、按 m-line 的 `TransportSpec` | `crates/ipcam-sip/src/sdp.rs:265` |
-| `call-ui/session` | offer/answer 协商、BUNDLE 判定、RTCP 端口与属性注入 | `crates/call-ui/src/session/ice.rs:218`、`:526` |
+| `call-ui/session` | offer/answer 协商、BUNDLE 判定、RTCP 端口与属性注入 | `crates/call-ui/src/session/ice.rs:231`、`:526` |
 | `call-ui/media` | 媒体句柄生命周期、收/发器装配 | `crates/call-ui/src/media/mod.rs:275`、`crates/call-ui/src/media/ice.rs:26` |
 | `ipcam-gst/rtp_recv` | 普通 RTP 接收；SIP 路径可选接入 `rtpbin` | `crates/ipcam-gst/src/rtp_recv/receiver.rs:111` |
-| `ipcam-gst/ice_media` | ICE 收发统一管线：`nicesrc/nicesink` + `rtpbin` | `crates/ipcam-gst/src/ice_media.rs:172` |
+| `ipcam-gst/ice_media` | ICE 收发统一管线：`nicesrc/nicesink` + `rtpbin` | `crates/ipcam-gst/src/ice_media.rs:174` |
 
 ## 4. 总体数据流
 
@@ -81,7 +81,7 @@ sequenceDiagram
 ```
 
 - `prepare` 按 mux 标志选择 component 数；非 mux 时音频/视频各一个
-  agent，并分别收集 component 1/2 端口（`crates/call-ui/src/session/ice.rs:218`）。
+  agent，并分别收集 component 1/2 端口（`crates/call-ui/src/session/ice.rs:231`）。
 - `offer_sdp` 把 ICE 属性注入普通 SDP，并写入本端 `a=rtcp`（`:70`）。
 - 主叫 offer 只列 Opus，避免对端按偏好选 PCMU 导致 ICE 回退（
   `crates/call-ui/src/session/outgoing.rs:94`）。
@@ -106,13 +106,13 @@ flowchart TD
 | 场景 | answer 行为 | 源码 |
 | --- | --- | --- |
 | 普通 RTP，offer 非 mux | 每条 m-line 写本端 `a=rtcp:<port>` | `crates/call-ui/src/session/incoming.rs:346` |
-| 普通 RTP，offer 声明 mux | 只回 `a=rtcp-mux`，不写 `a=rtcp` | `crates/call-ui/src/session/ice.rs:541` |
-| ICE，非 BUNDLE | 按 m-line 镜像 mux；非 mux 写 component 2 端口 | `crates/call-ui/src/session/ice.rs:400` |
-| ICE，真 BUNDLE | 写 `a=group:BUNDLE` + `a=mid`，两路同端口 | `crates/call-ui/src/session/ice.rs:526`、`:959` |
+| 普通 RTP，offer 声明 mux | 只回 `a=rtcp-mux`，不写 `a=rtcp` | `crates/call-ui/src/session/ice.rs:575` |
+| ICE，非 BUNDLE | 按 m-line 镜像 mux；非 mux 写 component 2 端口 | `crates/call-ui/src/session/ice.rs:434` |
+| ICE，真 BUNDLE | 写 `a=group:BUNDLE` + `a=mid`，两路同端口 | `crates/call-ui/src/session/ice.rs:560`、`:959` |
 
 BUNDLE 的判定条件不是“看到 group 就算”：必须同时满足
 `a=group:BUNDLE`、音频和视频各自的 `a=mid` 都在组里、两条 m-line 都
-声明 `a=rtcp-mux`（`crates/call-ui/src/session/ice.rs:526`）。否则仍按
+声明 `a=rtcp-mux`（`crates/call-ui/src/session/ice.rs:560`）。否则仍按
 两个独立 5-tuple 处理，避免出现“SDP 声称 BUNDLE、媒体却分开发”的
 半吊子状态。
 
@@ -156,14 +156,14 @@ flowchart TD
 - `request-pt-map` 返回 `media/payload/clock-rate/encoding-name`；视频
   必须带 `clock-rate=90000`（`crates/ipcam-gst/src/rtp_recv/receiver.rs:179`）。
 - mux 时 RTCP 与 RTP 同 socket；仍请求一个空 `recv_rtcp_sink` 建立
-  `sync_src` 路径（`crates/ipcam-gst/src/rtp_recv/receiver.rs:748`）。
+  `sync_src` 路径（`crates/ipcam-gst/src/rtp_recv/receiver.rs:759`）。
 - 非 mux 时独立 udpsrc 接 `recv_rtcp_sink`，同时驱动 component/socket
   的连通检查。
 - 动态输出 pad 名格式是
   `recv_rtp_src_<session>_<ssrc>_<pt>`；路由按 session+PT 找 depay
-  （`crates/ipcam-gst/src/rtp_recv/receiver.rs:728`）。
+  （`crates/ipcam-gst/src/rtp_recv/receiver.rs:739`）。
 - 录像/监控不设置 `sip`，保持旧 `VideoHead`/`AudioHead` 直连路径
-  （`crates/ipcam-gst/src/rtp_recv/receiver.rs:235`）。
+  （`crates/ipcam-gst/src/rtp_recv/receiver.rs:242`）。
 
 ### 6.2 ICE：`ice_media` 内统一 `rtpbin`
 
@@ -181,12 +181,12 @@ flowchart TD
     N2 -->|"非 mux RTCP"| NS2["nicesink(2)"]
 ```
 
-- `build_rtpbin` 固定 `ntp-sync=true`、`latency=200`，并为 Opus/H264 建
-  PT→caps 映射（`crates/ipcam-gst/src/ice_media.rs:305`）。
+- `build_rtpbin` 固定 `ntp-sync=true`、`latency=200`，并为 Opus/H264/H265 建
+  PT→caps 映射（`crates/ipcam-gst/src/ice_media.rs:321`）。
 - 接收输入：`nicesrc(1)` 接 `recv_rtp_sink`；mux 时用空 appsrc 占住
   `recv_rtcp_sink`，非 mux 时 `nicesrc(2)` 接 RTCP（`:353`）。
 - 动态接收 pad 按 session+PT 路由到音/视频 depay
-  （`crates/ipcam-gst/src/ice_media.rs:476`、`:495`）。
+  （`crates/ipcam-gst/src/ice_media.rs:525`、`:495`）。
 - 视频 tap 改为 `sync=true`，按 rtpbin 算出的 PTS 渲染；仍保留 drop 和
   max-buffers 防止慢消费者积压（`:1023`）。
 - 音频播放 sink 保持 `sync=true`，两路共用同一 pipeline clock，RTCP SR
@@ -221,11 +221,11 @@ flowchart LR
 
 - `build_send_channel` 先请求 `send_rtp_sink_N` 和 `send_rtcp_src_N`；
   `send_rtp_src_N` 是 sometimes pad，可能在建链前就出现，因此既要接
-  `pad-added`，也要在连接后补扫现有 pad（`crates/ipcam-gst/src/ice_media.rs:476`）。
+  `pad-added`，也要在连接后补扫现有 pad（`crates/ipcam-gst/src/ice_media.rs:525`）。
 - RTP 与 RTCP 统一用通用 `funnel` 合流，再进 `nicesink`。`rtpfunnel`
   只用于 BUNDLE 的多路 RTP 合流，不用于 RTCP（`:419`、`:871`）。
 - `rtpbin` 自动产生 RTCP SR；回归测试在接收端直接看到 PT=200
-  （`crates/ipcam-gst/src/ice_media.rs:1491`）。
+  （`crates/ipcam-gst/src/ice_media.rs:1693`）。
 - `nicesink` 保持 `sync=true`、`async=false`，按 RTP 时间戳 pacing，
   避免发送端把文件源一口气灌完（`:951`）。
 
@@ -248,7 +248,7 @@ sequenceDiagram
 ```
 
 回归测试先收 A 的 RTP 拿 SSRC，再向 A 发 RTCP PLI，断言后续 RTP 出现
-IDR（`crates/ipcam-gst/src/ice_media.rs:1585`）。
+IDR（`crates/ipcam-gst/src/ice_media.rs:1878`）。
 
 ## 8. 真 BUNDLE
 
@@ -256,9 +256,9 @@ IDR（`crates/ipcam-gst/src/ice_media.rs:1585`）。
 
 - 仅当对端 offer 满足 `group:BUNDLE + 两条 mid + 两条 rtcp-mux` 时，
   `prepare` 建 **一个** `IceAgent`，音频/视频共用同一 blob 和端口
-  （`crates/call-ui/src/session/ice.rs:218`）。
+  （`crates/call-ui/src/session/ice.rs:231`）。
 - answer 写 `a=group:BUNDLE` 和两条 `a=mid`，两路 m-line 端口相同
-  （`crates/call-ui/src/session/ice.rs:541`、`:959`）。
+  （`crates/call-ui/src/session/ice.rs:575`、`:959`）。
 - `into_media` 关闭独立视频 agent，只把音频 agent 传入媒体层；媒体层
   再把同一个 agent 同时用于音视频（`:161`、`crates/call-ui/src/media/ice.rs:26`）。
 
@@ -279,12 +279,12 @@ flowchart TD
 ```
 
 - `bundle=true` 时 `video_session = 0`，`rtpbin` 只建一个 session；
-  `request-pt-map` 同时返回 Opus 111 和 H264 96 的 caps
-  （`crates/ipcam-gst/src/ice_media.rs:305`）。
+  `request-pt-map` 同时返回 Opus 111 和 H264/H265 对应 PT 的 caps
+  （`crates/ipcam-gst/src/ice_media.rs:321`）。
 - 发送侧 `rtpfunnel` 把两路 RTP 合进 `send_rtp_sink_0`；RTCP 仍走通用
   `funnel`（`:419`、`:871`）。
-- 回归测试在同一个组件 1 上同时看到 H264、Opus 和 SR
-  （`crates/ipcam-gst/src/ice_media.rs:1702`）。
+- 回归测试在同一个组件 1 上同时看到 H264/H265、Opus 和 SR
+  （`crates/ipcam-gst/src/ice_media.rs:1995`）。
 
 当前限制：主叫 offer 仍不主动提 BUNDLE；BUNDLE 只在被叫 answer 路径
 实现。
@@ -302,7 +302,7 @@ flowchart TD
 `IceCallMedia::drop` 先 `handle.stop()`，再关闭 agent
 （`crates/call-ui/src/media/ice.rs:150`）。`LocalIce::into_media` 一旦
 把 agent 所有权交给媒体句柄，调用方不得再单独关闭 agent
-（`crates/call-ui/src/session/ice.rs:161`）。
+（`crates/call-ui/src/session/ice.rs:174`）。
 
 ## 10. 关键类型
 
@@ -315,7 +315,7 @@ flowchart TD
 | `LocalIce` | 本端 agent、blob、端口、mux/bundle 标志 | `crates/call-ui/src/session/ice.rs:32` |
 | `SipRecvConfig` | SIP 接收的 rtpbin 开关与 RTCP/PT 参数 | `crates/ipcam-gst/src/rtp_recv/config.rs:12` |
 | `RtpRecvConfig` | 接收器配置；`sip=None` 走旧路径 | `crates/ipcam-gst/src/rtp_recv/config.rs:50` |
-| `IceMediaConfig` | ICE 收发分支、mux/bundle、tap 配置 | `crates/ipcam-gst/src/ice_media.rs:77` |
+| `IceMediaConfig` | ICE 收发分支、mux/bundle、tap 配置 | `crates/ipcam-gst/src/ice_media.rs:79` |
 | `IceCallMedia` | ICE 媒体句柄：先停管线再关 agent | `crates/call-ui/src/media/ice.rs:17` |
 
 ## 11. 验证与证据
@@ -325,14 +325,18 @@ flowchart TD
 | 测试 | 覆盖点 | 位置 |
 | --- | --- | --- |
 | `keeps_component2_candidates_and_endpoints` | component 2 候选保留、按 component 取端点 | `crates/ipcam-ice/src/sdp.rs:571` |
-| `non_mux_prepare_writes_component2_and_rtcp_ports` | 非 mux offer 的 component 2 与 answer `a=rtcp` | `crates/call-ui/src/session/ice.rs:901` |
-| `bundle_offer_answer_uses_single_agent` | BUNDLE 单 agent、同端口、group/mid、连通 | `crates/call-ui/src/session/ice.rs:959` |
-| `sip_rtpbin_receives_video_and_rtcp_non_mux` | 普通 RTP + rtpbin + 非 mux RTCP | `crates/ipcam-gst/src/rtp_recv/receiver.rs:1290` |
-| `sip_rtpbin_receives_muxed_rtp` | mux 混流 + 空 RTCP 源 | `crates/ipcam-gst/src/rtp_recv/receiver.rs:1362` |
-| `start_ice_media_receives_video_through_rtpbin` | ICE 接收 + 动态 depay | `crates/ipcam-gst/src/ice_media.rs:1400` |
-| `start_ice_media_sends_rtcp_sr_with_mux` | 发送 mux、对端收到 RTP 与 PT=200 SR | `crates/ipcam-gst/src/ice_media.rs:1491` |
-| `ice_rtcp_pli_forces_keyframe` | RTCP PLI → IDR | `crates/ipcam-gst/src/ice_media.rs:1585` |
-| `bundle_sends_audio_video_and_sr_on_one_transport` | BUNDLE 单 transport 音视频 + SR | `crates/ipcam-gst/src/ice_media.rs:1702` |
+| `non_mux_prepare_writes_component2_and_rtcp_ports` | 非 mux offer 的 component 2 与 answer `a=rtcp` | `crates/call-ui/src/session/ice.rs:935` |
+| `bundle_offer_answer_uses_single_agent` | BUNDLE 单 agent、同端口、group/mid、连通 | `crates/call-ui/src/session/ice.rs:993` |
+| `sip_rtpbin_receives_video_and_rtcp_non_mux` | 普通 RTP + rtpbin + 非 mux RTCP | `crates/ipcam-gst/src/rtp_recv/receiver.rs:1353` |
+| `sip_rtpbin_receives_muxed_rtp` | mux 混流 + 空 RTCP 源 | `crates/ipcam-gst/src/rtp_recv/receiver.rs:1423` |
+| `video_tap_receives_h265_frames` | 旧直连路径 H265 接收 | `crates/ipcam-gst/src/rtp_recv/receiver.rs:1256` |
+| `video_file_h265_track_emits_packets` | H265 发送链出包 | `crates/ipcam-gst/src/rtp_send/sender.rs:430` |
+| `start_ice_media_receives_h265_through_rtpbin` | ICE H265 接收 | `crates/ipcam-gst/src/ice_media.rs:1602` |
+| `start_ice_media_receives_video_through_rtpbin` | ICE 接收 + 动态 depay | `crates/ipcam-gst/src/ice_media.rs:1513` |
+| `start_ice_media_sends_rtcp_sr_with_mux` | 发送 mux、对端收到 RTP 与 PT=200 SR | `crates/ipcam-gst/src/ice_media.rs:1693` |
+| `start_ice_media_sends_h265_with_sr` | ICE H265 发送 + SR | `crates/ipcam-gst/src/ice_media.rs:1787` |
+| `ice_rtcp_pli_forces_keyframe` | RTCP PLI → IDR | `crates/ipcam-gst/src/ice_media.rs:1878` |
+| `bundle_sends_audio_video_and_sr_on_one_transport` | BUNDLE 单 transport 音视频 + SR | `crates/ipcam-gst/src/ice_media.rs:1995` |
 
 ### 11.2 命令与结果
 
@@ -342,7 +346,7 @@ cargo clippy --workspace --all-targets --features sw-decode -- -D warnings
 cargo test --workspace --features sw-decode
 ```
 
-本次收尾时全部通过；`call-ui` 88 个测试、`ipcam-gst` 43 个测试通过
+本次收尾时全部通过；`call-ui` 89 个测试、`ipcam-gst` 47 个测试通过
 （4 个需要音频设备的测试保持 ignored）。
 
 ### 11.3 真机 1002
@@ -369,6 +373,7 @@ cargo test --workspace --features sw-decode
 | 多 SSRC | 限制 | 同一 media 的额外 SSRC 当前忽略并打 warn |
 | `ts-offset` 直接断言 | 未做 | 已测 SR 到达与 tap 出帧，未直接断言 jitterbuffer 数值 |
 | 板端 1.24.13 | 未验 | 本机 1.28.6 通过，RK3566 需按 tasks 0.11 复核 |
+| H265 编码器 | 已接、未上板 | 优先 `mpph265enc`，开发机回退 `x265enc`；板上延迟/CPU 未测 |
 
 ## 13. 相关提交
 
@@ -385,7 +390,7 @@ cargo test --workspace --features sw-decode
 
 ## 14. Review 建议顺序
 
-1. `crates/ipcam-gst/src/ice_media.rs:172`：先看单 `rtpbin` 的装配和 bundle 分支。
+1. `crates/ipcam-gst/src/ice_media.rs:174`：先看单 `rtpbin` 的装配和 bundle 分支。
 2. `crates/ipcam-gst/src/rtp_recv/receiver.rs:179`：再看普通 RTP 的 gated 路径与旧路径隔离。
-3. `crates/call-ui/src/session/ice.rs:218`：最后看 SDP/agent 端口与 BUNDLE 判定。
+3. `crates/call-ui/src/session/ice.rs:231`：最后看 SDP/agent 端口与 BUNDLE 判定。
 4. 对照第 11 节测试和第 12 节边界，确认哪些需要上板复测。

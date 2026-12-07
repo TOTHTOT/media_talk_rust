@@ -60,9 +60,9 @@ pub fn pick_audio(
 
 /// 视频协商: 优先 H264, 否则取第一个本端支持的编码.
 ///
-/// 这不是 SDP 的顺序要求, 而是本端能力约束: 发送链只有 H264, 对端同时
-/// 给 H264/H265 时选 H264 才能 `sendrecv`; 选 H265 只能 `recvonly`.
-/// H265-only offer 仍接受, answer 标 `recvonly` (只收不发).
+/// 这不是 SDP 的顺序要求, 而是兼容性策略: H264 硬解最普遍, 对端同时
+/// 给 H264/H265 时优先 H264; H265-only 也接受, 本端有 H265 编码器时
+/// 仍可以 `sendrecv`.
 ///
 /// # Arguments
 ///
@@ -158,7 +158,7 @@ pub fn build_answer(
                 *pt,
                 fmtp.as_deref(),
                 *codec,
-                *codec == VideoCodec::H264,
+                matches!(*codec, VideoCodec::H264 | VideoCodec::H265),
             )),
             None => sdp
                 .media_descriptions
@@ -270,8 +270,7 @@ mod tests {
         );
     }
 
-    /// H265 排在 H264 前面时仍优先 H264: 本端只能发 H264,
-    /// 选 H265 会让视频退化成 recvonly.
+    /// H265 排在 H264 前面时仍优先 H264: 兼容性更好.
     #[test]
     fn pick_video_prefers_h264_over_earlier_h265() {
         let offer = offer(concat!(
@@ -290,9 +289,9 @@ mod tests {
         );
     }
 
-    /// H265-only: 接收支持, answer 正确写 H265 且标 recvonly (发送链只有 H264)
+    /// H265-only: 接收/发送都支持, answer 正确写 H265 且标 sendrecv.
     #[test]
-    fn build_answer_h265_only_is_recvonly() {
+    fn build_answer_h265_only_is_sendrecv() {
         let offer = offer(concat!(
             "v=0\r\n",
             "o=- 1 1 IN IP4 192.168.1.50\r\n",
@@ -310,7 +309,8 @@ mod tests {
             answer.contains("a=rtpmap:96 H265/90000"),
             "answer:\n{answer}"
         );
-        assert!(answer.contains("a=recvonly"), "answer:\n{answer}");
+        assert!(answer.contains("a=sendrecv"), "answer:\n{answer}");
+        assert!(!answer.contains("a=recvonly"), "answer:\n{answer}");
         assert!(!answer.contains("m=video 0"), "answer:\n{answer}");
     }
 

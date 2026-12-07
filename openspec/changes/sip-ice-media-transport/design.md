@@ -148,7 +148,7 @@ answer（来自 192.168.11.168）：
 影响：
 
 - 已定：门口机只走 SIP 普通 RTP（PCMU/H264），不走 ICE；
-  ICE 只给手机用，本期只支持 Opus/H264。
+  ICE 只给手机用，本期只支持 Opus + H264/H265。
 - 它的 `a=rtcp:6001/6201` 正好是 SIP 普通 RTP 非 mux RTCP 的真实测试目标。
 - ICE 的 PCMU 后续再评估，不在本期范围。
 
@@ -324,7 +324,7 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 - **[component 2 端口/SDP 不一致]** → `media_endpoint` 按 component 取端口；answer 的 `a=rtcp` 必须等于 component 2 实际端口；加 SDP round-trip 测试。
 - **[发送 mux 的 caps/segment]** → `funnel` 已验证；`nicesink` 仍需 spike；必要时在 `funnel` 前加 capsfilter/queue。
 - **[BUNDLE 的 SSRC/PT 路由]** → 一个 session 多 PT 需要 `request-pt-map` 返回正确 clock-rate；先做单 session 双 PT spike。
-- **[编解码矩阵]** → 本期只支持 Opus/H264；客户设备若有 PCMU/H265，另开范围。
+- **[编解码矩阵]** → 本期只支持 Opus + H264/H265；客户设备若有 PCMU，另开范围。
 - **[发送侧 SR 与 pacing]** → `funnel` + `udpsink sync=true` 已验证可用；文件源/非 live 源的 pacing 需复核。
 
 ## Migration Plan
@@ -411,7 +411,7 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 3. **真 BUNDLE**：本期做（阶段 F）。
 4. **TURN**：本期不做，后置。
 5. **发送侧 SR**：必须。
-6. **编解码**：门口机 SIP 走 PCMU/H264；ICE 只给手机用，本期只支持 Opus/H264。
+6. **编解码**：门口机 SIP 走 PCMU/H264；ICE 只给手机用，本期只支持 Opus + H264/H265。
 7. **门禁机 1002 的 PCMU**：已定门禁机只走 SIP 普通 RTP，现有链路已支持 PCMU；
    ICE 的 PCMU 后续再评估，不在本期范围。
 
@@ -427,7 +427,7 @@ NACK/RTX 需要 `rtprtxsend`/`rtprtxreceive`/`rtpstorage`、RTX PT、发送缓�
 ### P2（互通验收）
 
 - 手机默认、桌面 Bundle、PBX、BUNDLE、跨网。
-- 编解码：本期只 Opus/H264；PCMU/PCMA/H265 另开范围。
+- 编解码：本期只 Opus + H264/H265；PCMU/PCMA 另开范围。
 
 ## Appendix: 复现要点
 

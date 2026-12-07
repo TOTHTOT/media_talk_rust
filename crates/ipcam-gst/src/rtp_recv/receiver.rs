@@ -190,15 +190,21 @@ fn build_rtpbin(cfg: &RtpRecvConfig, sip: &SipRecvConfig) -> Result<gst::Element
     let video_session = if sip.bundle { 0 } else { 1 };
     if let Some((_, codec)) = cfg.audio {
         maps.insert(
-            (0, sip.audio_pt as u32),
-            rtp_caps("audio", sip.audio_pt, 8000, codec.rtpmap_name(), Some(1)),
+            (0, codec.pt as u32),
+            rtp_caps(
+                "audio",
+                codec.pt,
+                codec.clock_rate,
+                codec.codec.rtpmap_name(),
+                Some(1),
+            ),
         );
     }
     if let Some((_, codec)) = cfg.video {
-        let names = video_codec_names(codec)?;
+        let names = video_codec_names(codec.codec)?;
         maps.insert(
-            (video_session, sip.video_pt as u32),
-            rtp_caps("video", sip.video_pt, 90000, names.encoding, None),
+            (video_session, codec.pt as u32),
+            rtp_caps("video", codec.pt, codec.clock_rate, names.encoding, None),
         );
     }
     let maps = Arc::new(maps);
@@ -217,6 +223,7 @@ fn rtp_caps(
     encoding: &str,
     channels: Option<i32>,
 ) -> gst::Caps {
+    let encoding = encoding.to_ascii_uppercase();
     let mut s = gst::Structure::builder("application/x-rtp")
         .field("media", media)
         .field("payload", pt as i32)
@@ -246,7 +253,8 @@ fn build_media_tracks(
         Some(sip) if sip.bundle => 0,
         _ => 1,
     };
-    if let Some((port, codec)) = cfg.video {
+    if let Some((port, rtp_codec)) = cfg.video {
+        let codec = rtp_codec.codec;
         let head = match (sip, rtpbin) {
             (Some(sip), Some(rtpbin)) => {
                 let names = video_codec_names(codec)?;
@@ -260,27 +268,29 @@ fn build_media_tracks(
                     stats.clone(),
                 )?;
                 if let Ok(mut map) = routes.lock() {
-                    map.insert((video_session, sip.video_pt as u32), head.depay.clone());
+                    map.insert((video_session, rtp_codec.pt as u32), head.depay.clone());
                 }
                 head
             }
             _ => build_video_head(
                 cfg.video_socket.as_ref(),
                 port,
+                rtp_codec.pt,
                 &video_codec_names(codec)?,
                 stats.clone(),
             )?,
         };
         link_and_collect_video(pipeline, mux, cfg, codec, head, &mut src_pads)?;
     }
-    if let Some((port, codec)) = cfg.audio {
+    if let Some((port, rtp_codec)) = cfg.audio {
+        let codec = rtp_codec.codec;
         let head = match (sip, rtpbin) {
             (Some(sip), Some(rtpbin)) => {
                 let names = audio_codec_names(codec)?;
                 let head =
                     build_rtpbin_audio_head(pipeline, rtpbin, cfg, sip, 0, &names, stats.clone())?;
                 if let Ok(mut map) = routes.lock() {
-                    map.insert((0, sip.audio_pt as u32), head.depay.clone());
+                    map.insert((0, rtp_codec.pt as u32), head.depay.clone());
                 }
                 head
             }
@@ -573,6 +583,7 @@ struct VideoHead {
 fn build_video_head(
     socket: Option<&crate::SharedUdpSocket>,
     port: u16,
+    pt: u8,
     names: &VideoCodecNames,
     stats: Arc<crate::PktStats>,
 ) -> Result<VideoHead, GstStreamError> {
@@ -582,7 +593,7 @@ fn build_video_head(
         .structure(
             gst::Structure::builder("application/x-rtp")
                 .field("media", "video")
-                .field("payload", 96i32)
+                .field("payload", pt as i32)
                 .field("encoding-name", names.encoding)
                 .build(),
         )
@@ -1165,6 +1176,7 @@ fn link_audio_tee(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ipcam_core::{AudioRtpCodec, VideoRtpCodec};
     use std::time::Duration;
 
     fn test_dir(name: &str) -> std::path::PathBuf {
@@ -1211,7 +1223,7 @@ mod tests {
             sip: None,
             video_tap: Some(tap),
             tap_max_width: Some(160),
-            video: Some((42130, VideoCodec::H264)),
+            video: Some((42130, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
             audio: None,
             video_socket: None,
             audio_socket: None,
@@ -1238,6 +1250,56 @@ mod tests {
         assert_eq!(*dims.lock(), (160, 120));
     }
 
+    /// 旧直连路径的 H265 接收: udpsrc → rtph265depay → h265parse →
+    /// avdec_h265, PT 由配置传入而不是写死 96.
+    #[test]
+    fn video_tap_receives_h265_frames() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::ensure_init_internal().unwrap();
+        if gst::ElementFactory::find("rtph265pay").is_none() {
+            return;
+        }
+
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tap: crate::VideoFrameSink = {
+            let frames = frames.clone();
+            std::sync::Arc::new(parking_lot::Mutex::new(move |_f: crate::RawVideoFrame| {
+                frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }))
+        };
+
+        let receiver = start_rtp_receiver(RtpRecvConfig {
+            path: None,
+            playback: false,
+            sip: None,
+            video_tap: Some(tap),
+            tap_max_width: None,
+            video: Some((42132, VideoRtpCodec::new(96, VideoCodec::H265, 90_000))),
+            audio: None,
+            video_socket: None,
+            audio_socket: None,
+        })
+        .expect("H265 receiver starts");
+
+        let sender = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 \
+             ! x265enc tune=zerolatency ! h265parse ! rtph265pay pt=96 \
+             ! udpsink host=127.0.0.1 port=42132",
+        )
+        .expect("H265 sender pipeline parses")
+        .downcast::<gst::Pipeline>()
+        .expect("sender is a pipeline");
+        sender.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+
+        receiver.stop();
+        sender.set_state(gst::State::Null).ok();
+        assert!(
+            frames.load(std::sync::atomic::Ordering::Relaxed) > 5,
+            "H265 tap got no frames"
+        );
+    }
+
     /// 端到端: 真发 RTP (本机环回) → 接收器合并成 TS → stop() 注入 EOS
     /// 收尾 (TS 无索引, EOS 只是冲刷; 文件非空且能被 discoverer 认出即可).
     /// gst-launch 测不了这条路径: 它对 udpsrc 注入不了 EOS, 只有
@@ -1256,8 +1318,8 @@ mod tests {
             sip: None,
             video_tap: None,
             tap_max_width: None,
-            video: Some((42110, VideoCodec::H264)),
-            audio: Some((42112, AudioCodec::G711U)),
+            video: Some((42110, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
+            audio: Some((42112, AudioRtpCodec::new(0, AudioCodec::G711U, 8_000))),
             video_socket: None,
             audio_socket: None,
         })
@@ -1314,11 +1376,9 @@ mod tests {
             playback: false,
             video_tap: Some(tap),
             tap_max_width: None,
-            video: Some((42210, VideoCodec::H264)),
-            audio: Some((42212, AudioCodec::G711U)),
+            video: Some((42210, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
+            audio: Some((42212, AudioRtpCodec::new(0, AudioCodec::G711U, 8_000))),
             sip: Some(SipRecvConfig {
-                audio_pt: 0,
-                video_pt: 96,
                 audio_rtcp_socket: Some(audio_rtcp),
                 video_rtcp_socket: Some(video_rtcp),
                 audio_rtcp_mux: false,
@@ -1379,11 +1439,9 @@ mod tests {
             playback: false,
             video_tap: Some(tap),
             tap_max_width: None,
-            video: Some((42220, VideoCodec::H264)),
+            video: Some((42220, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
             audio: None,
             sip: Some(SipRecvConfig {
-                audio_pt: 111,
-                video_pt: 96,
                 audio_rtcp_socket: None,
                 video_rtcp_socket: None,
                 audio_rtcp_mux: true,
@@ -1431,7 +1489,7 @@ mod tests {
             video_tap: None,
             tap_max_width: None,
             video: None,
-            audio: Some((42114, AudioCodec::G711U)),
+            audio: Some((42114, AudioRtpCodec::new(0, AudioCodec::G711U, 8_000))),
             video_socket: None,
             audio_socket: None,
         })
@@ -1473,8 +1531,8 @@ mod tests {
             sip: None,
             video_tap: None,
             tap_max_width: None,
-            video: Some((42120, VideoCodec::H264)),
-            audio: Some((42122, AudioCodec::G711U)),
+            video: Some((42120, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
+            audio: Some((42122, AudioRtpCodec::new(0, AudioCodec::G711U, 8_000))),
             video_socket: None,
             audio_socket: None,
         })
@@ -1523,8 +1581,8 @@ mod tests {
             sip: None,
             video_tap: None,
             tap_max_width: None,
-            video: Some((42124, VideoCodec::H264)),
-            audio: Some((42126, AudioCodec::G711U)),
+            video: Some((42124, VideoRtpCodec::new(96, VideoCodec::H264, 90_000))),
+            audio: Some((42126, AudioRtpCodec::new(0, AudioCodec::G711U, 8_000))),
             video_socket: None,
             audio_socket: None,
         })

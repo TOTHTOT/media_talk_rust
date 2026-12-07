@@ -12,7 +12,7 @@ use super::config::{AudioDest, RtpDest};
 use crate::GstStreamError;
 use crate::PktStats;
 use crate::gstutil::make;
-use ipcam_core::AudioCodec;
+use ipcam_core::{AudioCodec, VideoCodec};
 
 /// 音频编码对应的 (encoder, payloader) 元件名; None = 不支持发
 fn audio_encode_elements(codec: AudioCodec) -> Option<(&'static str, &'static str)> {
@@ -35,12 +35,76 @@ fn configure_x264enc(enc: &gst::Element) {
     enc.set_property("aud", false);
 }
 
+/// 视频编码器工厂名. H265 优先板端 `mpph265enc` (Rockchip MPP),
+/// 开发机回退 `x265enc`; 都没有时该路视频不发送.
+pub(crate) fn video_send_encoder_name(codec: VideoCodec) -> Option<&'static str> {
+    match codec {
+        VideoCodec::H264 => Some("x264enc"),
+        VideoCodec::H265 => {
+            if gst::ElementFactory::find("mpph265enc").is_some() {
+                Some("mpph265enc")
+            } else if gst::ElementFactory::find("x265enc").is_some() {
+                Some("x265enc")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn video_send_payloader_name(codec: VideoCodec) -> Option<&'static str> {
+    match codec {
+        VideoCodec::H264 => Some("rtph264pay"),
+        VideoCodec::H265 => Some("rtph265pay"),
+        _ => None,
+    }
+}
+
+fn set_if_exists(enc: &gst::Element, name: &str, value: &str) {
+    if enc.find_property(name).is_some() {
+        // 按 GParamSpec 的类型解析字符串, 兼容 int/uint/bool/enum;
+        // mpph265enc 与 x265enc 同名属性的类型可能不同.
+        enc.set_property_from_str(name, value);
+    }
+}
+
+/// H265 编码器属性按 element 能力设置: `mpph265enc` 与 `x265enc` 的
+/// 属性名/单位不同, 只设置确实存在的属性, 避免 glib critical.
+fn configure_h265enc(enc: &gst::Element) {
+    let factory = enc
+        .factory()
+        .map(|f| f.name().to_string())
+        .unwrap_or_default();
+    set_if_exists(enc, "tune", "zerolatency");
+    set_if_exists(enc, "speed-preset", "veryfast");
+    if factory == "x265enc" {
+        // x265enc 的 bitrate 单位是 kbit/s.
+        set_if_exists(enc, "bitrate", "400");
+    } else {
+        // MPP 常见属性是 bps (bit/s); 有就设, 没有保持驱动默认.
+        set_if_exists(enc, "bps", "400000");
+    }
+    set_if_exists(enc, "key-int-max", "30");
+    set_if_exists(enc, "gop", "30");
+    set_if_exists(enc, "aud", "false");
+}
+
+fn configure_video_encoder(codec: VideoCodec, enc: &gst::Element) {
+    match codec {
+        VideoCodec::H264 => configure_x264enc(enc),
+        VideoCodec::H265 => configure_h265enc(enc),
+        _ => {}
+    }
+}
+
 /// 视频源支路 (SIP/ICE 发送链共用的编码前段):
-/// queue → videoconvert → videoscale → capsfilter → x264enc(基础五属性).
+/// queue → videoconvert → videoscale → capsfilter → H264/H265 encoder.
 /// videoscale + capsfilter 常驻, 编码前统一 I420 方像素;
 /// max_width 有值时限宽 (范围 caps, 保持宽高比). 尾部 (payloader/sink)
-/// 由各链路自拼: SIP 走 rtph264pay → udpsink, ICE 走 rtph264pay → nicesink.
+/// 由各链路自拼: SIP 走 rtph26xpay → udpsink, ICE 走 rtph26xpay → nicesink.
 pub(crate) fn video_source_branch(
+    codec: VideoCodec,
     max_width: Option<u32>,
 ) -> Result<Vec<gst::Element>, GstStreamError> {
     // convert 编码格式转换
@@ -68,9 +132,28 @@ pub(crate) fn video_source_branch(
     );
     chain.push(scale);
     chain.push(caps);
-    let enc = make("x264enc")?;
-    configure_x264enc(&enc);
+    let enc_name = video_send_encoder_name(codec).ok_or_else(|| {
+        GstStreamError::InvalidConfig(format!("no video encoder available for {codec:?}"))
+    })?;
+    let enc = make(enc_name)?;
+    configure_video_encoder(codec, &enc);
     chain.push(enc);
+    if codec == VideoCodec::H265 {
+        // x265enc/mpph265enc 的 caps 里没有稳定的 VPS/SPS/PPS; 先 parse
+        // 成 byte-stream, rtph265pay 才能在 IDR 前带参数集.
+        let parse = make("h265parse")?;
+        parse.set_property("config-interval", -1i32);
+        chain.push(parse);
+        let bs = make("capsfilter")?;
+        bs.set_property(
+            "caps",
+            gst::Caps::builder("video/x-h265")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
+        );
+        chain.push(bs);
+    }
     Ok(chain)
 }
 
@@ -95,15 +178,27 @@ pub(super) fn link_video_send_chain(
     socket: Option<crate::SharedUdpSocket>,
     stats: Arc<PktStats>,
 ) -> Result<(), GstStreamError> {
-    let mut chain = video_source_branch(dest.max_width)?;
-    // doorphone 硬解约束 (SIP 专用, 不进共用支路): 每个 NAL 切到 MTU 以下,
-    // 从源头消除 FU-A 分片需求 (mode 0)
-    if let Some(enc) = chain.last() {
+    let mut chain = video_source_branch(dest.codec.codec, dest.max_width)?;
+    // doorphone H264 硬解约束 (SIP 专用, 不进共用支路): 每个 NAL 切到
+    // MTU 以下, 从源头消除 FU-A 分片需求 (mode 0). H265 编码器没有这个
+    // 选项, 且目标对端不要求 mode 0.
+    if dest.codec.codec == VideoCodec::H264
+        && let Some(enc) = chain.last()
+        && enc.find_property("option-string").is_some()
+    {
         enc.set_property("option-string", "slice-max-size=1300");
     }
-    let pay = make("rtph264pay")?;
-    pay.set_property("pt", dest.payload_type as u32);
-    pay.set_property("config-interval", 1i32);
+    let pay_name = video_send_payloader_name(dest.codec.codec).ok_or_else(|| {
+        GstStreamError::InvalidConfig(format!(
+            "unsupported video codec for send: {:?}",
+            dest.codec.codec
+        ))
+    })?;
+    let pay = make(pay_name)?;
+    pay.set_property("pt", dest.codec.pt as u32);
+    if pay.find_property("config-interval").is_some() {
+        pay.set_property("config-interval", 1i32);
+    }
     install_pkt_probe(&pay, stats.clone(), false)?;
     chain.extend([pay, make_udpsink(dest.addr, socket.as_ref())?]);
     let refs: Vec<&gst::Element> = chain.iter().collect();
@@ -130,15 +225,15 @@ pub(super) fn link_audio_send_chain(
     );
     // 编码器/payloader 按 answer 协商结果选: PCMA→alawenc/rtppcmapay,
     // PCMU→mulawenc/rtppcmupay
-    let Some((enc_name, pay_name)) = audio_encode_elements(dest.codec) else {
+    let Some((enc_name, pay_name)) = audio_encode_elements(dest.codec.codec) else {
         return Err(GstStreamError::InvalidConfig(format!(
             "unsupported audio codec for send: {:?}",
-            dest.codec
+            dest.codec.codec
         )));
     };
     let enc = make(enc_name)?;
     let pay = make(pay_name)?;
-    pay.set_property("pt", dest.payload_type as u32);
+    pay.set_property("pt", dest.codec.pt as u32);
     install_pkt_probe(&pay, stats.clone(), true)?;
     let sink = make_udpsink(dest.addr, socket.as_ref())?;
     chain.extend([caps, enc, pay, sink]);
@@ -175,15 +270,23 @@ fn install_pkt_probe(
     let src_pad = pay
         .static_pad("src")
         .ok_or_else(|| GstStreamError::Link("payloader has no src pad".into()))?;
-    src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
-        let counter = if is_audio {
-            &stats.audio_pkts
-        } else {
-            &stats.video_pkts
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        gst::PadProbeReturn::Ok
-    });
+    src_pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_pad, info| {
+            let counter = if is_audio {
+                &stats.audio_pkts
+            } else {
+                &stats.video_pkts
+            };
+            let n = match info.data.as_ref() {
+                Some(gst::PadProbeData::Buffer(_)) => 1,
+                Some(gst::PadProbeData::BufferList(list)) => list.len() as u64,
+                _ => 0,
+            };
+            counter.fetch_add(n, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        },
+    );
     Ok(())
 }
 

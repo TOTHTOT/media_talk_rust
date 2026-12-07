@@ -5,12 +5,12 @@
 - [x] 0.3 已定：真 BUNDLE 本期做（阶段 F）
 - [x] 0.4 已定：TURN 后置，不在本期
 - [x] 0.5 已定：发送侧 RTCP SR 必须
-- [x] 0.6 已定：只支持 Opus/H264
+- [x] 0.6 已定：只支持 Opus + H264/H265
 - [x] 0.7 spike：`IceAgent(components=2)` + `nicesrc(2)` 收 RTCP、`nicesink(2)` 发 RTCP
 - [x] 0.8 spike：BUNDLE 单 `rtpbin` session 双 PT/SSRC + `request-pt-map`
 - [x] 0.9 spike：主动发 PLI。结论：`rtph264depay request-keyframe` 不自动发 PLI（事件缺 ssrc/payload，且需要源 RTCP 地址）；Phase D 必须做显式桥接
 - [x] 0.10 spike：`funnel` + `nicesink`。`funnel`/`udpsink` 与 `nicesink(2)` 已分别验证；组合留 Phase C 回归
-- [ ] 0.11 板上复核：1.24.13 的 mux 接收、`funnel` 发送、`nicesrc(2)`、PLI/FIR
+- [ ] 0.11 板上复核：1.24.13 的 mux 接收、`funnel` 发送、`nicesrc(2)`、PLI/FIR、`mpph265enc` 收发
 - [x] 0.12 真机 1002：非 mux，audio PCMU/8000，video H264，`a=rtcp:6001/6201`；已定门口机只走 SIP，ICE 的 PCMU 后续再评估
 
 ## 1. TransportSpec 与 SDP
@@ -47,6 +47,7 @@
 - [x] 3.7 视频 caps 补 `clock-rate=90000`
 - [x] 3.8 通话视频 tap 改 `sync=true`（或带 PTS 的 UI 调度）
 - [ ] 3.9 回归：合成 RTP+SR 断言 `ts-offset`/PTS；无 SR 时降级可见（SR 到达/关键帧已测，ts-offset 断言待补）
+- [x] 3.10 H265 接收：普通 RTP 与 ICE 都按 `rtph265depay/h265parse/avdec_h265` 建链，PT 取协商值
 
 ## 4. 发送侧 rtpbin + funnel + SR
 
@@ -57,6 +58,7 @@
 - [x] 4.5 产生 RTCP SR；对端能收到并用于同步
 - [x] 4.6 验证 `funnel` + `nicesink`，以及 `sync=true` 的 pacing
 - [x] 4.7 回归：发送 mux → 对端 `rtpbin` 收到 SR；`rtpfunnel` 负例
+- [x] 4.8 H265 发送：板端优先 `mpph265enc`，开发机回退 `x265enc`；`rtph265pay` + SR 已测
 
 ## 5. RTCP 反馈
 
@@ -88,6 +90,7 @@ TURN 不在本期；后续单独立项：`IceConfig` TURN、libnice relay 候选
 - [x] 8.3 `cargo test --workspace --features sw-decode`
 - [x] 8.4 SDP fixture 全通过
 - [x] 8.5 headless：component 2、mux 收/发、SR/PTS、PLI/FIR、BUNDLE
+- [x] 8.10 headless：H265 普通 RTP 收/发、ICE H265 收/发、SR
 - [ ] 8.6 真机：Android 默认 offer、桌面 Bundle 开/关、PBX recording 开/关、BUNDLE 通话
 - [ ] 8.7 真机：RK3566 上 latency/CPU/唇音同步
 - [ ] 8.8 更新 `docs/av-sync.md`、`docs/pitfalls.md`、README 已知问题 12/13/14

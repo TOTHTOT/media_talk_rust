@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioCodec, AudioRtpCodec, VideoCodec, VideoRtpCodec};
 use ipcam_gst::{
     AudioDest, RtpDest, RtpRecvConfig, RtpSendConfig, TrackSource, VideoFrameSink,
     sendable_audio_codec, start_rtp_receiver, start_rtp_sender,
@@ -128,8 +128,14 @@ async fn self_call_send_recv_file() -> Result<()> {
         sip: None,
         video_tap: Some(tap),
         tap_max_width: None,
-        video: Some((CALLEE_VIDEO_PORT, VideoCodec::H264)),
-        audio: Some((CALLEE_AUDIO_PORT, AudioCodec::G711U)),
+        video: Some((
+            CALLEE_VIDEO_PORT,
+            VideoRtpCodec::new(96, VideoCodec::H264, 90_000),
+        )),
+        audio: Some((
+            CALLEE_AUDIO_PORT,
+            AudioRtpCodec::new(0, AudioCodec::G711U, 8_000),
+        )),
         video_socket: Some(callee_video_sock.clone()),
         audio_socket: Some(callee_audio_sock.clone()),
     })?;
@@ -166,15 +172,22 @@ async fn self_call_send_recv_file() -> Result<()> {
             TrackSource::File(oceans()),
             AudioDest {
                 addr: peer_audio.addr,
-                payload_type: peer_audio.payload_type,
-                codec: sendable_audio_codec(&peer_audio.codec).expect("answer codec must be G.711"),
+                codec: AudioRtpCodec::new(
+                    peer_audio.payload_type,
+                    sendable_audio_codec(&peer_audio.codec).expect("answer codec must be G.711"),
+                    8_000,
+                ),
             },
         )),
         video: Some((
             TrackSource::File(oceans()),
             RtpDest {
                 addr: peer_video.addr,
-                payload_type: peer_video.payload_type,
+                codec: VideoRtpCodec::new(
+                    peer_video.payload_type,
+                    VideoCodec::from_name(&peer_video.codec),
+                    90_000,
+                ),
                 max_width: None,
             },
         )),

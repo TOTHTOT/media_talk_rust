@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use ipcam_core::{AudioCodec, VideoCodec};
+use ipcam_core::{AudioRtpCodec, VideoRtpCodec};
 
 use crate::GstStreamError;
 
@@ -10,10 +10,6 @@ use crate::GstStreamError;
 /// 只有 SIP/ICE 媒体会话打开它, 用 jitterbuffer + RTCP SR 做音画同步.
 #[derive(Clone)]
 pub struct SipRecvConfig {
-    /// 音频 m-line 的 RTP payload type (answer 协商值).
-    pub audio_pt: u8,
-    /// 视频 m-line 的 RTP payload type (answer 协商值).
-    pub video_pt: u8,
     /// 非 mux 时独立 RTCP 端口用的共享 socket; mux 时不使用.
     pub audio_rtcp_socket: Option<crate::SharedUdpSocket>,
     pub video_rtcp_socket: Option<crate::SharedUdpSocket>,
@@ -32,8 +28,6 @@ pub struct SipRecvConfig {
 impl std::fmt::Debug for SipRecvConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SipRecvConfig")
-            .field("audio_pt", &self.audio_pt)
-            .field("video_pt", &self.video_pt)
             .field("audio_rtcp_socket", &self.audio_rtcp_socket.is_some())
             .field("video_rtcp_socket", &self.video_rtcp_socket.is_some())
             .field("audio_rtcp_mux", &self.audio_rtcp_mux)
@@ -55,11 +49,11 @@ pub struct RtpRecvConfig {
     /// 进 autovideosink (屏幕); 和 path 可同时开 (tee 分叉), 是全双工
     /// 对讲的扬声器通路. 注意没接 AEC, 同机麦克风回传时建议插耳机
     pub playback: bool,
-    /// (监听端口, 协商出的 codec); None = 不收视频
-    pub video: Option<(u16, VideoCodec)>,
-    /// (监听端口, 协商出的 codec); None = 不收音频.
+    /// (监听端口, 协商出的视频编码/PT); None = 不收视频
+    pub video: Option<(u16, VideoRtpCodec)>,
+    /// (监听端口, 协商出的音频编码/PT); None = 不收音频.
     /// 存盘时 G.711 会解码后转 opus 进 mp4 (mp4 容器不认 G.711 载荷)
-    pub audio: Option<(u16, AudioCodec)>,
+    pub audio: Option<(u16, AudioRtpCodec)>,
     /// SIP 通话时走 rtpbin (jitterbuffer + RTCP SR 同步); None = 旧路径.
     pub sip: Option<SipRecvConfig>,
     /// 视频帧 tap: Some 时视频解码后经 appsink 吐 RGBA 裸帧给回调

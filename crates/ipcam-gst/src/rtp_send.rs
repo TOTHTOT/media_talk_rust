@@ -4,7 +4,8 @@
 //! 链形 (每轨独立):
 //!   视频: 源 → [解码] → queue → videoconvert
 //!         → [videoscale → capsfilter(width≤max_width, 保持宽高比)]
-//!         → x264enc → rtph264pay(config-interval=1) → udpsink
+//!         → x264enc/mpph265enc/x265enc → rtph264pay/rtph265pay
+//!         (config-interval=1) → udpsink
 //!   音频: 源 → [解码] → queue → audioconvert → audioresample
 //!         → capsfilter(8kHz/mono) → alawenc|mulawenc
 //!         → rtppcmapay|rtppcmupay → udpsink
@@ -28,7 +29,7 @@ pub use source::{TrackSource, parse_track_source};
 
 // ice_media (ICE 通话媒体管线) 复用的源支路/插拔件: 提取后提升为 crate 内
 // 可见, 逻辑与 SIP 链路完全一致.
-pub(crate) use chain::{audio_source_branch, video_source_branch};
+pub(crate) use chain::{audio_source_branch, video_send_payloader_name, video_source_branch};
 pub(crate) use source::{
     TrackKind, camera_src_name, file_uri, mic_src_name, plug_device_source, plug_uri_source,
     redact_uri_credentials,

@@ -49,8 +49,9 @@ pub fn build_av_offer(
 /// Linphone mode 0 能出画面而 mode 1 黑屏. 代价是片源必须切成 < MTU 的
 /// slice (rtp_send 的测试片源已按 slice-max-size=1300 重编码).
 ///
-/// `sendrecv=false` 用于 H265-only 对端: 本端只有 H264 编码器, 收 H265
-/// 但不发视频, answer 必须写 `a=recvonly`, 不能假装 sendrecv.
+/// `sendrecv=false` 用于本端不能发送的视频编码: 仍然接收, 但 answer 必须
+/// 写 `a=recvonly`, 不能假装 sendrecv. 当前 H264/H265 都有编码器, 正常
+/// 走 sendrecv; AV1 等未支持编码会被协商层直接拒绝.
 pub(crate) fn video_media_description(
     port: u16,
     pt: u8,

@@ -151,7 +151,7 @@ async fn try_ice_answer(
     // BUNDLE offer 可能只在第一条 m-line 放 ICE 候选 (其余靠 group 复用),
     // 这种情况下 remote.video 为空但视频仍要走同一个 agent.
     let bundle = ice::offer_requests_bundle(&offer_text);
-    let want_video = codecs.video_pt.is_some() && (remote.video.is_some() || bundle);
+    let want_video = codecs.video.is_some() && (remote.video.is_some() || bundle);
     let local = prepare_incoming_ice(ctx, offer, offer_text.as_ref(), want_video).await?;
     build_incoming_ice_answer(local, ctx, offer, &offer_text, codecs)
 }
@@ -159,7 +159,10 @@ async fn try_ice_answer(
 /// 解析远端 ICE; 无 ICE / 无音频 ICE 都回退普通 RTP.
 fn parse_incoming_ice(offer_text: &str) -> Option<ipcam_ice::sdp::RemoteMedia> {
     let remote = match ipcam_ice::sdp::parse_offer(offer_text) {
-        Ok(remote) => remote,
+        Ok(remote) => {
+            info!(remote_ice_offer = ?remote, "incoming offer has ICE");
+            remote
+        }
         Err(_) => {
             info!("incoming offer has no ICE, using plain RTP");
             return None;
