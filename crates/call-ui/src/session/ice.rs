@@ -225,8 +225,11 @@ impl LocalIce {
     }
 
     /// 覆盖协商出的 payload type (主叫在 answer 到达后调用).
+    ///
+    /// 非 BUNDLE 没有视频 agent 就表示本路不收视频; BUNDLE 下视频复用
+    /// audio agent, `video_agent` 本来就是 None, 不能据此把视频编码删掉.
     pub fn set_codecs(&mut self, mut codecs: IceCodecs) {
-        if self.video_agent.is_none() {
+        if self.video_agent.is_none() && !self.bundle {
             codecs.video = None;
         }
         self.codecs = codecs;
@@ -1466,6 +1469,12 @@ mod tests {
             true,
         );
         assert!(answer.contains("a=group:BUNDLE as vs"), "answer:\n{answer}");
+        let codecs = offer_supports_ice(&offer).expect("ICE codecs");
+        local.set_codecs(codecs);
+        assert!(
+            local.codecs.video.is_some(),
+            "BUNDLE reuses audio agent, video codec must survive set_codecs"
+        );
         local
             .add_remote(LINPHONE_BUNDLE_OFFER)
             .await
